@@ -122,17 +122,22 @@ fn check_signature(url: &str, manifest: &[u8], key: &str, official: bool) -> Res
     }
 }
 
+/// Whether `candidate` comes after `current`: in semver order when both parse (so 1.0.0 follows 1.0.0-beta.1 and
+/// 1.0.0-beta.2 follows 1.0.0-beta.1), any difference at all otherwise.
+fn is_newer(candidate: &str, current: &str) -> bool {
+    match (semver::Version::parse(candidate.trim_start_matches('v')), semver::Version::parse(current)) {
+        (Ok(a), Ok(b)) => a > b,
+        _ => candidate != current,
+    }
+}
+
 /// Returns the newer release on `channel`, if any.
 pub fn check(url: &str, channel: &str) -> Result<Option<Release>> {
     let raw = read_url(url)?;
     check_signature(url, &raw, UPDATE_KEY, url == DEFAULT_MANIFEST)?;
     let manifest: HashMap<String, Release> = serde_json::from_slice(&raw).context("The update manifest is not valid")?;
     let Some(rel) = manifest.get(channel).or_else(|| manifest.get("stable")).cloned() else { bail!("No \"{channel}\" channel in the update manifest") };
-    let newer = match (semver::Version::parse(rel.version.trim_start_matches('v')), semver::Version::parse(VERSION)) {
-        (Ok(a), Ok(b)) => a > b,
-        _ => rel.version != VERSION,
-    };
-    if !newer { return Ok(None); }
+    if !is_newer(&rel.version, VERSION) { return Ok(None); }
     if !rel.artifacts.contains_key(target()) { bail!("Version {} has no download for {}", rel.version, target()) }
     Ok(Some(rel))
 }
@@ -346,6 +351,16 @@ mod tests {
     fn sign(pair: &ring::signature::Ed25519KeyPair, data: &[u8]) -> String {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.encode(pair.sign(data).as_ref())
+    }
+
+    #[test]
+    fn versions_are_compared_in_semver_order_betas_included() {
+        assert!(is_newer("1.0.0", "1.0.0-beta.1"), "the final release follows its beta");
+        assert!(is_newer("1.0.0-beta.2", "1.0.0-beta.1"));
+        assert!(is_newer("v1.0.1", "1.0.0"));
+        assert!(!is_newer("1.0.0-beta.1", "1.0.0"), "a beta is not an update to its final release");
+        assert!(!is_newer("1.0.0", "1.0.0"));
+        assert!(is_newer("nightly-2", "nightly-1"), "versions that are not semver update on any difference");
     }
 
     #[test]

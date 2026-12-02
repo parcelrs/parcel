@@ -1,6 +1,6 @@
 [package]
 name = "parcel"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 edition = "2024"
 description = "Parcel: one native home for your projects, servers, deploys, git and coding agents"
 license = "MIT"
