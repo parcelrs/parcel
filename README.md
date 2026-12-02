@@ -4,6 +4,8 @@
 
 Write it, merge it, ship it. Parcel is one native home for your projects: the servers they run on, the places they deploy to, their git history and the coding agents that work in them, side by side. Written in Rust with [GPUI](https://www.gpui.rs). macOS first; Windows and Linux are in the code and on the way.
 
+**[Website](https://parcelrs.github.io/)** · [Issues](https://github.com/parcelrs/parcel/issues) · [Relay setup](relay/README.md)
+
 <p align="center"><img src="assets/demo.png" alt="Parcel showing a project dashboard with its apps, servers and git changes"></p>
 
 ## What it does
