@@ -43,6 +43,8 @@ pub struct ToolAccounts {
 }
 
 fn binary() -> Option<PathBuf> {
+    // A stand-in for aisw (scripts/demo.sh uses one, so the demo shows accounts without touching the real ones).
+    if let Some(p) = std::env::var_os("PARCEL_AISW").map(PathBuf::from) { return p.is_file().then_some(p); }
     let home = dirs::home_dir().unwrap_or_default();
     [home.join(".local/bin/aisw"), PathBuf::from("/opt/homebrew/bin/aisw"), PathBuf::from("/usr/local/bin/aisw")].into_iter().find(|p| p.is_file())
         .or_else(|| std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(if cfg!(windows) { "aisw.exe" } else { "aisw" })).find(|p| p.is_file())))

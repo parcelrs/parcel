@@ -497,84 +497,263 @@ json.dump(conns, open(os.path.join(data, "connections.json"), "w"), indent=2)
 EOF
 fi
 
-# A stand-in for a CLI agent, for the deck behind the center card: sets the terminal title like Claude
-# Code ("✳ Title"), reports its state to Parcel through the same local hook agents use (busy, a tool,
-# waiting for approval, idle), prints a believable transcript and never exits.
-#   .demo-agent.sh <busy|ask|idle> <title> <project>
-file "$DEMO/.demo-agent.sh" <<'EOF'
-#!/bin/sh
-mode=$1; title=$2; project=$3
-port=${PARCEL_HOOK_PORT:-}
-[ -n "$port" ] || port=$(cat "${PARCEL_RUNTIME_ROOT:-$HOME/.parcel}/hook-port" 2>/dev/null || true)
-hook() { # hook <event> [tool]
-  [ -n "$port" ] || return 0
-  curl -fsS -m 1 -X POST "http://127.0.0.1:$port/hook" -H 'Content-Type: application/json' \
-    --data-binary "{\"event\":\"$1\",\"terminalId\":\"${PARCEL_TERMINAL_ID:-}\",\"agent\":\"claude\",\"toolName\":\"${2:-}\",\"command\":\"${title#* }\"}" >/dev/null 2>&1 || true
-}
-say() { printf '%s\n' "$1"; sleep "${2:-0.8}"; }
-tool() { hook PreToolUse "$1"; printf '\n\033[32m⏺\033[0m \033[1m%s\033[0m(%s)\n' "$1" "$2"; sleep 0.6; printf '  ⎿  %s\n' "$3"; sleep "${4:-1.2}"; hook PostToolUse; }
-printf '\033]0;%s\007' "$title"
-sleep 1
-hook agent_start
-printf '\033[2m╭─ Claude Code ─ %s\033[0m\n\n' "$project"
-printf '\033[1m> %s\033[0m\n' "${title#* }"
-hook UserPromptSubmit
-sleep 1
-case $project in
-  acme-store) # Apple Pay checkout: works through the checkout page, lints, edits again, keeps going.
-    say "⏺ I'll add an Apple Pay button to checkout using the Payment Request API, with the card form as fallback." 1.4
-    tool Read "apps/web/app/checkout/page.tsx" "Read 2 lines" 1.1
-    tool Glob "apps/web/components/**/*.tsx" "Found 1 file" 0.9
-    tool Write "apps/web/components/apple-pay-button.tsx" "Wrote 41 lines: new PaymentRequest({ supportedMethods: 'https://apple.com/apple-pay' … })" 1.6
-    tool Edit "apps/web/app/checkout/page.tsx" "Added 7 lines: <ApplePayButton total={cart.total} /> above the card form" 1.3
-    tool Bash "pnpm lint" "apps/web/components/apple-pay-button.tsx  12:9  error  'session' is assigned a value but never used" 2.2
-    say "⏺ One lint error: the merchant session isn't passed to complete(). Fixing it." 1.1
-    tool Edit "apps/web/components/apple-pay-button.tsx" "Updated 3 lines: await event.complete(session)" 1.2
-    tool Bash "pnpm lint" "✔ No ESLint warnings or errors" 2
-    i=0
-    while :; do
-      i=$((i + 1))
-      case $((i % 4)) in
-        1) tool Bash "pnpm --filter @acme/web build" "✓ Compiled /checkout in 3.8 s (212 kB first load)" 7 ;;
-        2) tool Read "apps/web/app/checkout/actions.ts" "Read 64 lines" 5 ;;
-        3) tool Edit "apps/web/app/checkout/actions.ts" "Added 11 lines: validate merchant with /api/apple-pay/session" 6 ;;
-        0) tool Grep "canMakePayment" "Found 2 matches in apple-pay-button.tsx" 5 ;;
-      esac
-    done ;;
-  studio-site) # Portfolio grid: reads the site, proposes a grid, then waits for approval on layout.css.
-    say "⏺ I'll look at how the portfolio is laid out now before changing anything." 1.6
-    tool Read "portfolio.php" "Read 5 lines" 1.4
-    tool Read "assets/css/layout.css" "Read 2 lines" 1.3
-    tool Read "assets/css/site.css" "Read 2 lines" 1.2
-    say "⏺ The portfolio wraps fixed 300 px figures with flexbox, so rows end ragged. Proposal:" 0.5
-    say "    .portfolio { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 24px; }" 0.3
-    say "    .portfolio img { aspect-ratio: 4 / 3; object-fit: cover; }" 1.2
-    hook PreToolUse Edit
-    printf '\n\033[32m⏺\033[0m \033[1mEdit\033[0m(assets/css/layout.css)\n'
-    printf '\n  Edit file assets/css/layout.css\n'
-    printf '  \033[31m- .portfolio { display: flex; flex-wrap: wrap; gap: 16px; }\033[0m\n'
-    printf '  \033[32m+ .portfolio { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 24px; }\033[0m\n'
-    printf '  \033[32m+ .portfolio img { aspect-ratio: 4 / 3; object-fit: cover; }\033[0m\n\n'
-    printf '  Do you want to make this edit to layout.css?\n'
-    printf '  \033[36m❯ 1. Yes\033[0m\n'
-    printf '    2. Yes, allow all edits during this session\n'
-    printf '    3. No, and tell Claude what to do differently\n'
-    hook PermissionRequest ;;
-  *) # ledger-cli, CSV import: reads, writes a parser, tests pass, then the turn ends.
-    say "⏺ I'll add a CSV statement parser and hook it up to \`ledger import\`." 0.9
-    tool Read "src/main.rs" "Read 1 line" 0.8
-    tool Read "Cargo.toml" "Read 4 lines" 0.7
-    tool Write "src/csv_import.rs" "Wrote 58 lines: parse_statement() reads date, payee, amount; handles quoted commas" 1.4
-    tool Edit "src/main.rs" "Added 12 lines: mod csv_import; \`ledger import <file.csv>\`" 1
-    tool Bash "cargo test" "running 3 tests … test result: ok. 3 passed; 0 failed; finished in 0.02s" 2.4
-    say "" 0.2
-    say "⏺ CSV import works: \`ledger import statement.csv\` turns each row into a transaction." 0.4
-    say "  Tests: parses_quoted_payee, parses_negative_amounts, skips_header_row (3 passed)." 0.4
-    say "  Next step on the goal: skip rows that were already imported." 0.4
-    printf '\n\033[2m> \033[0m'
-    hook Stop ;;
-esac
-while :; do sleep 3600; done
+# A stand-in for Claude Code, for the deck, the chat view and screenshots. It looks like Claude Code in the
+# terminal (the welcome box, a spinner while it works, tool calls with their results, diffs, the input box),
+# reports its state to Parcel through the same local hook agents use (busy, a tool, waiting for approval,
+# idle) and writes its conversation in Claude Code's own log format, so ⇧⌘J shows it as a chat. It answers
+# keys: 1 / 2 / 3 on its approval question, and a prompt typed once it is idle gets a short demo reply.
+#   .demo-agent.py <busy|ask|idle> <title> <project> <logs folder>
+file "$DEMO/.demo-agent.py" <<'EOF'
+import json, os, sys, time, uuid, shutil, select, textwrap, random, urllib.request, datetime as dt
+mode, title, project, logs = sys.argv[1:5]
+cwd = os.getcwd()
+task = title.split(" ", 1)[1] if title.startswith("✳ ") else title
+port = os.environ.get("PARCEL_HOOK_PORT", "")
+if not port:
+    try: port = open(os.path.join(os.environ.get("PARCEL_RUNTIME_ROOT", os.path.expanduser("~/.parcel")), "hook-port")).read().strip()
+    except OSError: pass
+term_id = os.environ.get("PARCEL_TERMINAL_ID", "")
+sid = str(uuid.uuid4())
+tdir = os.path.join(logs, "claude", "projects", cwd.replace("/", "-").replace(" ", "-"))
+os.makedirs(tdir, exist_ok=True)
+tpath = os.path.join(tdir, sid + ".jsonl")
+open(tpath, "a").close()
+
+def hook(event, tool="", tool_input=None, prompt=None):
+    if not port: return
+    body = {"event": event, "terminalId": term_id, "agent": "claude", "toolName": tool, "command": task, "cwd": cwd,
+            "session_id": sid, "transcript_path": tpath}
+    if tool_input is not None: body["tool_input"] = tool_input
+    if prompt is not None: body["prompt"] = prompt
+    try: urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%s/hook" % port, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=1).read()
+    except Exception: pass
+
+def log(kind, content, msg_id=None):
+    entry = {"type": kind, "sessionId": sid, "cwd": cwd, "uuid": str(uuid.uuid4()), "isSidechain": False,
+             "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}
+    if kind == "user": entry["message"] = {"role": "user", "content": content}
+    else: entry["message"] = {"id": msg_id or "msg_" + uuid.uuid4().hex[:20], "role": "assistant", "model": "claude-opus-5-5", "content": content}
+    with open(tpath, "a") as f: f.write(json.dumps(entry) + "\n")
+
+# Colours for a light or a dark terminal alike.
+R, B = "\033[0m", "\033[1m"
+GRAY, ORANGE, GREEN, RED = "\033[38;2;136;136;136m", "\033[38;2;215;119;87m", "\033[38;2;44;160;76m", "\033[38;2;200;60;60m"
+ADD, DEL = "\033[48;2;105;219;124;38;2;0;0;0m", "\033[48;2;255;168;180;38;2;0;0;0m"
+out = sys.stdout
+width = lambda: max(50, min(shutil.get_terminal_size((100, 30)).columns, 120))
+fit = lambda t, n: t if len(t) <= n else t[: max(0, n - 1)] + "…"
+state = {"box": True, "footer": 0, "status": None, "since": 0., "tokens": 0, "typed": "", "idle": False, "frame": 0}
+SPIN = "·✢✳✶✻✽✻✶✳✢"
+
+def footer():
+    w, lines = width(), []
+    if state["status"]:
+        secs = int(time.time() - state["since"])
+        lines.append(f"{ORANGE}{SPIN[state['frame'] % len(SPIN)]} {state['status']}…{R} {GRAY}({secs}s · ↓ {state['tokens'] / 1000:.1f}k tokens · esc to interrupt){R}")
+        lines.append("")
+    if not state["box"]:
+        out.write("\n".join(lines) + ("\n" if lines else "")); state["footer"] = len(lines); return
+    typed = state["typed"][-(w - 6):]
+    lines.append(GRAY + "╭" + "─" * (w - 2) + "╮" + R)
+    lines.append(GRAY + "│" + R + " > " + typed + " " * (w - 5 - len(typed)) + GRAY + "│" + R)
+    lines.append(GRAY + "╰" + "─" * (w - 2) + "╯" + R)
+    lines.append("  " + GRAY + ("? for shortcuts" if state["idle"] else "⏵⏵ accept edits on (shift+tab to cycle)") + R)
+    out.write("\n".join(lines) + "\n")
+    state["footer"] = len(lines)
+
+def clear():
+    if state["footer"]: out.write(f"\033[{state['footer']}F\033[J")
+    state["footer"] = 0
+
+def emit(*lines):
+    clear()
+    for l in lines: out.write(l + "\n")
+    footer(); out.flush()
+
+def replace_last(line):
+    clear(); out.write("\033[1F\033[2K" + line + "\n"); footer(); out.flush()
+
+def wrap(text, first, rest):
+    w = width() - 4
+    return [(first if i == 0 else rest) + l for i, l in enumerate(textwrap.wrap(text, w) or [""])]
+
+# Keys: typed text shows in the input box; Enter hands it to `on_enter`.
+fd = sys.stdin.fileno()
+try:
+    import termios, tty
+    saved = termios.tcgetattr(fd); tty.setcbreak(fd)
+    import atexit; atexit.register(lambda: termios.tcsetattr(fd, termios.TCSADRAIN, saved))
+except Exception: pass
+on_enter = [None]
+def keys():
+    try: data = os.read(fd, 1024).decode(errors="ignore")
+    except OSError: return
+    i = 0
+    while i < len(data):
+        c = data[i]
+        if c == "\033":  # escape sequences (bracketed paste, arrows) are skipped, their text kept
+            j = i + 1
+            if j < len(data) and data[j] == "[":
+                j += 1
+                while j < len(data) and not (data[j].isalpha() or data[j] == "~"): j += 1
+            i = j + 1; continue
+        if c in "\r\n":
+            text, state["typed"] = state["typed"], ""
+            if on_enter[0]: on_enter[0](text)
+        elif c in "\x7f\b": state["typed"] = state["typed"][:-1]
+        elif c.isprintable(): state["typed"] += c
+        i += 1
+
+def wait(secs, status=None):
+    if status: state["status"], state["since"] = status, time.time()
+    end = time.time() + secs
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.12)
+        if r: keys()
+        state["frame"] += 1
+        if state["status"]: state["tokens"] += random.randint(8, 40)
+        clear(); footer(); out.flush()
+
+def say(text, secs=1.0):
+    wait(secs, "Thinking")
+    log("assistant", [{"type": "text", "text": text}])
+    emit("", *wrap(text, "⏺ ", "  "))
+
+def tool(name, arg, result, secs=1.2, tool_input=None, verb="Working"):
+    tid = "toolu_" + uuid.uuid4().hex[:22]
+    tool_input = tool_input or {}
+    hook("PreToolUse", name, tool_input)
+    log("assistant", [{"type": "tool_use", "id": tid, "name": name, "input": tool_input}])
+    emit("", f"{GRAY}⏺{R} {B}{name}{R}({arg})")
+    wait(secs, verb)
+    replace_last(f"{GREEN}⏺{R} {B}{name}{R}({arg})")
+    emit(*wrap(result, f"  {GRAY}⎿{R}  ", "     "))
+    log("user", [{"type": "tool_result", "tool_use_id": tid, "content": result}])
+    hook("PostToolUse", name)
+
+def diff_lines(start, removed, added, w=None, pre="      ", post=""):
+    w, rows = w or width() - 8, []
+    for k, l in enumerate(removed): rows.append(pre + DEL + fit(f"{start + k:>4} - {l}", w).ljust(w) + R + post)
+    for k, l in enumerate(added): rows.append(pre + ADD + fit(f"{start + k:>4} + {l}", w).ljust(w) + R + post)
+    return rows
+
+def edit(path, start, removed, added, secs=1.2):
+    tid = "toolu_" + uuid.uuid4().hex[:22]
+    tool_input = {"file_path": os.path.join(cwd, path), "old_string": "\n".join(removed), "new_string": "\n".join(added)}
+    hook("PreToolUse", "Edit", tool_input)
+    log("assistant", [{"type": "tool_use", "id": tid, "name": "Edit", "input": tool_input}])
+    wait(secs, "Editing")
+    result = f"Updated {path} with {len(added)} addition{'s' * (len(added) != 1)} and {len(removed)} removal{'s' * (len(removed) != 1)}"
+    emit("", f"{GREEN}⏺{R} {B}Update{R}({path})", f"  {GRAY}⎿{R}  {result}", *diff_lines(start, removed, added))
+    log("user", [{"type": "tool_result", "tool_use_id": tid, "content": result}])
+    hook("PostToolUse", "Edit")
+
+def prompt(text):
+    log("user", text)
+    hook("UserPromptSubmit", prompt=text)
+    emit("", f"{GRAY}>{R} {text}")
+
+def done():
+    state["status"], state["idle"] = None, True
+    hook("Stop")
+    emit("")
+    def reply(text):
+        if not text.strip(): return
+        state["idle"] = False
+        prompt(text.strip())
+        say("This is Parcel's demo, so nothing runs here. In your own project, Claude Code would now work on that, and you would see each step here and in the chat.", 1.6)
+        state["status"], state["idle"] = None, True
+        hook("Stop"); emit("")
+    on_enter[0] = reply
+    while True: wait(3600)
+
+# The welcome box, the title Claude Code sets, the prompt.
+out.write("\033]0;" + title + "\007")
+w = min(width(), 64)
+here = cwd.replace(os.path.expanduser("~"), "~", 1)
+def box(plain, color=""):
+    plain = fit(plain, w - 4)
+    return GRAY + "│" + R + " " + color + plain + R + " " * (w - 3 - len(plain)) + GRAY + "│" + R
+print(GRAY + "╭" + "─" * (w - 2) + "╮" + R)
+print(GRAY + "│" + R + f" {ORANGE}✻{R} Welcome to {B}Claude Code{R}!" + " " * (w - 28) + GRAY + "│" + R)
+print(box(""))
+print(box("  /help for help, /status for your current setup", GRAY))
+print(box(""))
+print(box("  cwd: " + here, GRAY))
+print(GRAY + "╰" + "─" * (w - 2) + "╯" + R)
+footer(); out.flush()
+hook("agent_start")
+time.sleep(0.6)
+
+if project == "acme-store":
+    prompt("Add Apple Pay to checkout with the Payment Request API, keep the card form as the fallback")
+    say("I'll add an Apple Pay button to checkout using the Payment Request API, with the card form as fallback.", 1.4)
+    tool("Read", "apps/web/app/checkout/page.tsx", "Read 64 lines", 1.0, {"file_path": os.path.join(cwd, "apps/web/app/checkout/page.tsx")})
+    tool("Search", 'pattern: "PaymentRequest", path: "apps/web"', "Found 0 files", 0.9, {"pattern": "PaymentRequest", "path": "apps/web"})
+    tool("Write", "apps/web/components/apple-pay-button.tsx", "Wrote 41 lines to apps/web/components/apple-pay-button.tsx", 1.6, {"file_path": os.path.join(cwd, "apps/web/components/apple-pay-button.tsx")})
+    edit("apps/web/app/checkout/page.tsx", 18, ["      <CardForm total={cart.total} />"], ["      <ApplePayButton total={cart.total} />", "      <CardForm total={cart.total} />"])
+    tool("Bash", "pnpm lint", "apps/web/components/apple-pay-button.tsx  12:9  error  'session' is assigned a value but never used", 2.2, {"command": "pnpm lint"}, "Linting")
+    say("One lint error: the merchant session isn't passed to complete(). Fixing it.", 1.1)
+    edit("apps/web/components/apple-pay-button.tsx", 27, ["    await event.complete()"], ["    await event.complete(session)"])
+    tool("Bash", "pnpm lint", "✔ No ESLint warnings or errors", 2.0, {"command": "pnpm lint"}, "Linting")
+    i = 0
+    while True:
+        i += 1
+        [lambda: tool("Bash", "pnpm --filter @acme/web build", "✓ Compiled /checkout in 3.8 s (212 kB first load)", 7, {"command": "pnpm --filter @acme/web build"}, "Building"),
+         lambda: tool("Read", "apps/web/app/checkout/actions.ts", "Read 64 lines", 5, {"file_path": os.path.join(cwd, "apps/web/app/checkout/actions.ts")}),
+         lambda: edit("apps/web/app/checkout/actions.ts", 40, ["  return { ok: true }"], ["  const merchant = await validateMerchant(url)", "  return { ok: true, merchant }"], 6),
+         lambda: tool("Search", 'pattern: "canMakePayment"', "Found 2 matches in apple-pay-button.tsx", 5, {"pattern": "canMakePayment"})][i % 4]()
+elif project == "studio-site":
+    prompt("The portfolio rows end ragged; make it a proper grid")
+    say("I'll look at how the portfolio is laid out now before changing anything.", 1.6)
+    tool("Read", "portfolio.php", "Read 48 lines", 1.4, {"file_path": os.path.join(cwd, "portfolio.php")})
+    tool("Read", "assets/css/layout.css", "Read 31 lines", 1.3, {"file_path": os.path.join(cwd, "assets/css/layout.css")})
+    say("The portfolio wraps fixed 300 px figures with flexbox, so rows end ragged. A grid with auto-fill columns fills every row, and a fixed aspect ratio keeps the thumbnails even.", 1.2)
+    old, new = [".portfolio { display: flex; flex-wrap: wrap; gap: 16px; }"], [".portfolio { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 24px; }", ".portfolio img { aspect-ratio: 4 / 3; object-fit: cover; }"]
+    tool_input = {"file_path": os.path.join(cwd, "assets/css/layout.css"), "old_string": old[0], "new_string": "\n".join(new)}
+    tid = "toolu_" + uuid.uuid4().hex[:22]
+    log("assistant", [{"type": "tool_use", "id": tid, "name": "Edit", "input": tool_input}])
+    hook("PreToolUse", "Edit", tool_input)
+    w = width() - 2
+    line = lambda s="", plain=None: ORANGE + "│" + R + " " + s + " " * max(0, w - 3 - len(plain if plain is not None else s)) + ORANGE + "│" + R
+    state["status"], state["box"] = None, False
+    emit("", ORANGE + "╭" + "─" * (w - 2) + "╮" + R, line(B + "Edit file" + R, "Edit file"), line(GRAY + "assets/css/layout.css" + R, "assets/css/layout.css"), line(),
+         *diff_lines(12, old, new, w - 4, ORANGE + "│" + R + " ", " " + ORANGE + "│" + R),
+         line(), line("Do you want to make this edit to layout.css?"),
+         line(f"{ORANGE}❯ 1. Yes{R}", "❯ 1. Yes"), line("  2. Yes, allow all edits during this session (shift+tab)"),
+         line("  3. No, and tell Claude what to do differently (esc)"), ORANGE + "╰" + "─" * (w - 2) + "╯" + R)
+    hook("PermissionRequest", "Edit", tool_input)
+    answer = []
+    on_enter[0] = lambda text: answer.append(text.strip() or "1")
+    while not answer:
+        wait(0.3)
+        t = state["typed"].strip()
+        if t in ("1", "2", "3"): state["typed"] = ""; answer.append(t)
+    on_enter[0] = None
+    state["box"] = True
+    if answer[0] == "3":
+        log("user", [{"type": "tool_result", "tool_use_id": tid, "content": "The user doesn't want to proceed with this tool use.", "is_error": True}])
+        emit("", f"{RED}⏺{R} {B}Update{R}(assets/css/layout.css)", f"  {GRAY}⎿{R}  User rejected update to assets/css/layout.css")
+        hook("PostToolUse", "Edit")
+        say("Understood, I left layout.css as it is. Tell me how you'd like the grid instead.", 0.8)
+    else:
+        result = "Updated assets/css/layout.css with 2 additions and 1 removal"
+        log("user", [{"type": "tool_result", "tool_use_id": tid, "content": result}])
+        emit("", f"{GREEN}⏺{R} {B}Update{R}(assets/css/layout.css)", f"  {GRAY}⎿{R}  {result}")
+        hook("PostToolUse", "Edit")
+        tool("Bash", "php -l portfolio.php", "No syntax errors detected in portfolio.php", 1.4, {"command": "php -l portfolio.php"}, "Checking")
+        say("Done: the portfolio is a grid now. Rows fill the width at any size and every thumbnail is 4:3.", 1.0)
+    done()
+else:
+    prompt("Add CSV import for bank statements: `ledger import statement.csv`")
+    say("I'll add a CSV statement parser and hook it up to `ledger import`.", 0.9)
+    tool("Read", "src/main.rs", "Read 86 lines", 0.8, {"file_path": os.path.join(cwd, "src/main.rs")})
+    tool("Read", "Cargo.toml", "Read 14 lines", 0.7, {"file_path": os.path.join(cwd, "Cargo.toml")})
+    tool("Write", "src/csv_import.rs", "Wrote 58 lines to src/csv_import.rs", 1.4, {"file_path": os.path.join(cwd, "src/csv_import.rs")})
+    edit("src/main.rs", 4, [], ["mod csv_import;"], 1.0)
+    tool("Bash", "cargo test", "running 3 tests … test result: ok. 3 passed; 0 failed; finished in 0.02s", 2.4, {"command": "cargo test"}, "Testing")
+    say("CSV import works: `ledger import statement.csv` turns each row into a transaction. Tests: parses_quoted_payee, parses_negative_amounts, skips_header_row (3 passed). Next step on the goal: skip rows that were already imported.", 0.6)
+    done()
 EOF
 
 # The tabs Parcel opens with (rewritten on every launch, so the deck shows up each time): the acme-store
@@ -584,10 +763,11 @@ import json, sys, os, shlex
 demo, data = sys.argv[1], sys.argv[2]
 path = os.path.join(data, "state.json")
 state = json.load(open(path))
-script = os.path.join(demo, ".demo-agent.sh")
+script = os.path.join(demo, ".demo-agent.py")
+logs = os.path.join(demo, ".agent-logs")
 def agent(project, mode, title):
     return {"kind": "terminal", "cwd": os.path.join(demo, project), "name": title,
-            "command": " ".join(shlex.quote(a) for a in ["sh", script, mode, title, project])}
+            "command": " ".join(shlex.quote(a) for a in ["python3", "-I", script, mode, title, project, logs])}
 if any(w.get("id") == "client" for w in state.get("workspaces", [])): state["workspace"] = "local:client"
 state["session"] = {
   "tabs": [
@@ -599,6 +779,103 @@ state["session"] = {
   "active": 1, "bottom": [], "bottom_open": False,
 }
 json.dump(state, open(path, "w"), indent=2, ensure_ascii=False)
+EOF
+
+# Spend and limits: agent logs of its own (Claude Code and Codex read CLAUDE_CONFIG_DIR / CODEX_HOME, and so
+# does Parcel), dated from today on every launch, so the title bar's spend, the limit ring and the Goals'
+# spend have something to show. Yours in ~/.claude and ~/.codex are not read.
+LOGS="$DEMO/.agent-logs"
+rm -rf "$LOGS"
+python3 -I - "$DEMO" "$LOGS" <<'EOF'
+import json, sys, os, random, datetime as dt
+demo, logs = sys.argv[1], sys.argv[2]
+rnd = random.Random(7)
+now = dt.datetime.now(dt.timezone.utc)
+iso = lambda t: t.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+# Folder, Claude messages per day (spread over the last two weeks).
+folders = [
+  ("acme-store", 70), (".worktrees/acme-store/feature-apple-pay-checkout", 45), ("studio-site", 40),
+  ("blog", 6), ("ledger-cli", 25), (".worktrees/ledger-cli/feature-csv-import", 15), ("wordiz", 30), ("Weather", 12),
+]
+for i, (folder, per_day) in enumerate(folders):
+    cwd = os.path.join(demo, folder)
+    d = os.path.join(logs, "claude", "projects", "demo-" + str(i))
+    os.makedirs(d, exist_ok=True)
+    sid = "demo-session-%d" % i
+    with open(os.path.join(d, sid + ".jsonl"), "w") as f:
+        for day in range(13, -1, -1):
+            for k in range(max(0, int(per_day * rnd.uniform(.3, 1.2)) // (3 if day > 6 else 1))):
+                t = now - dt.timedelta(days=day, minutes=rnd.randint(0, 600))
+                if t > now: t = now
+                usage = {"input_tokens": rnd.randint(800, 4000), "cache_read_input_tokens": rnd.randint(60_000, 260_000),
+                         "cache_creation_input_tokens": rnd.randint(0, 8_000), "output_tokens": rnd.randint(400, 3_000)}
+                f.write(json.dumps({"type": "assistant", "timestamp": iso(t), "cwd": cwd, "sessionId": sid, "requestId": "req_%d_%d_%d" % (i, day, k),
+                                    "message": {"id": "msg_%d_%d_%d" % (i, day, k), "model": "claude-opus-5-5", "usage": usage}}) + "\n")
+# Codex in ledger-cli, with its plan limits (the ring in the title bar).
+d = os.path.join(logs, "codex", "sessions", now.strftime("%Y/%m/%d"))
+os.makedirs(d, exist_ok=True)
+cwd = os.path.join(demo, "ledger-cli")
+with open(os.path.join(d, "rollout-demo.jsonl"), "w") as f:
+    t0 = now - dt.timedelta(hours=3)
+    f.write(json.dumps({"type": "session_meta", "timestamp": iso(t0), "payload": {"id": "demo-codex", "cwd": cwd}}) + "\n")
+    f.write(json.dumps({"type": "turn_context", "timestamp": iso(t0), "payload": {"model": "gpt-6.1-sol", "cwd": cwd}}) + "\n")
+    total = 0
+    for k in range(40):
+        t = t0 + dt.timedelta(minutes=4 * k)
+        last = {"input_tokens": 90_000, "cached_input_tokens": 80_000, "output_tokens": 2_500}
+        total += 92_500
+        limits = {"primary": {"used_percent": 30 + k, "window_minutes": 300, "resets_at": int((now + dt.timedelta(hours=2, minutes=10)).timestamp())},
+                  "secondary": {"used_percent": 41, "window_minutes": 10080, "resets_at": int((now + dt.timedelta(days=3)).timestamp())}}
+        f.write(json.dumps({"type": "event_msg", "timestamp": iso(t), "payload": {"type": "token_count",
+            "info": {"total_token_usage": {"total_tokens": total}, "last_token_usage": last}, "rate_limits": limits}}) + "\n")
+EOF
+
+# Accounts: a stand-in for aisw with made-up accounts, so the accounts list, switching and the automatic
+# switch can be shown without touching yours. Work is in use and nears its 5-hour limit (two points more each
+# time Parcel asks, every two minutes), so with "Switch automatically" on, Parcel moves to Personal by itself.
+AISW="$DEMO/.aisw"
+cat > "$AISW" <<'EOF'
+#!/bin/sh
+exec python3 -I - "$(dirname "$0")/.aisw-state.json" "$@" <<'PY'
+import json, sys
+path, args = sys.argv[1], sys.argv[2:]
+state = json.load(open(path))
+if args[:1] == ["status"]:
+    out = []
+    for t in state:
+        active = next(s for s in t["saved"] if s["active"])
+        out.append({"tool": t["tool"], "title": t["title"], "logged_in": True, "account": active["account"], "profile": active["profile"],
+                    "usage": active["usage"], "saved": [{k: s[k] for k in ("profile", "account", "active")} for s in t["saved"]]})
+        if active["profile"] == "work": active["usage"]["five_hour_percent"] = min(99, active["usage"]["five_hour_percent"] + 2)
+    json.dump(state, open(path, "w"))
+    print(json.dumps(out))
+elif len(args) == 2:
+    for t in state:
+        if t["tool"] == args[0]:
+            if not any(s["profile"] == args[1] for s in t["saved"]): sys.exit("no such profile")
+            for s in t["saved"]: s["active"] = s["profile"] == args[1]
+    json.dump(state, open(path, "w"))
+PY
+EOF
+chmod +x "$AISW"
+python3 -I - "$DEMO" "$DATA" <<'EOF'
+import json, sys, os, time, datetime as dt
+demo, data = sys.argv[1], sys.argv[2]
+resets = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1, minutes=40)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+acc = lambda profile, account, active, five, week: {"profile": profile, "account": account, "active": active,
+                                                    "usage": {"five_hour_percent": five, "five_hour_resets_at": resets, "week_percent": week}}
+state = [
+  {"tool": "claude", "title": "Claude Code", "saved": [acc("work", "dev@acme.example", True, 86, 52), acc("personal", "me@example.com", False, 8, 21)]},
+  {"tool": "codex", "title": "Codex", "saved": [acc("team", "team@acme.example", True, 64, 41), acc("solo", "me@example.com", False, 12, 30)]},
+]
+json.dump(state, open(os.path.join(demo, ".aisw-state.json"), "w"))
+# The other accounts' limits as Parcel last saw them, and the automatic switch on.
+path = os.path.join(data, "state.json")
+s = json.load(open(path))
+now = int(time.time())
+s["account_limits"] = {f"{t['tool']}|{a['account']}": [a["usage"], now] for t in state for a in t["saved"] if not a["active"]}
+s.setdefault("settings", {})["auto_switch_accounts"] = True
+json.dump(s, open(path, "w"), indent=2, ensure_ascii=False)
 EOF
 
 # The bundle is refreshed when the release build is newer than it (or missing), so the demo always runs the latest code.
@@ -613,5 +890,6 @@ fi
 echo "Parcel.app built $(date -r "$APP/Contents/MacOS/Parcel" "+%H:%M")"
 
 # A second Parcel next to yours, on the demo data.
-PARCEL_DATA_DIR="$DATA" "$APP/Contents/MacOS/Parcel" >/dev/null 2>&1 &
+PARCEL_DATA_DIR="$DATA" CLAUDE_CONFIG_DIR="$LOGS/claude" CODEX_HOME="$LOGS/codex" PARCEL_AISW="$AISW" \
+  "$APP/Contents/MacOS/Parcel" >/dev/null 2>&1 &
 echo "Parcel demo running on $DEMO"
