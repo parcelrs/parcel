@@ -1,0 +1,19 @@
+[package]
+name = "parcel-relay"
+version = "0.1.0"
+edition = "2021"
+description = "Relay between Parcel on a Mac and the phone page: forwards encrypted frames, reads nothing."
+license = "MIT"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jsonwebtoken = "9"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "json"] }
+
+[profile.release]
+opt-level = 3
+strip = true

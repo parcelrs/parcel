@@ -1,0 +1,15 @@
+{ "name": "GitHub Dark", "appearance": "dark", "style": {
+  "editor.background": "#212121", "editor.foreground": "#e6edf3", "editor.active_line.background": "#2a2a2d",
+  "editor.line_number": "#6e7681", "editor.active_line_number": "#e6edf3",
+  "syntax": {
+    "comment": { "color": "#8b949e", "font_style": "italic" }, "comment.doc": { "color": "#8b949e", "font_style": "italic" },
+    "keyword": { "color": "#ff7b72" }, "operator": { "color": "#ff7b72" }, "preproc": { "color": "#ff7b72" },
+    "string": { "color": "#a5d6ff" }, "string.escape": { "color": "#a5d6ff" }, "string.regex": { "color": "#7ee787" }, "string.special": { "color": "#a5d6ff" }, "string.special.symbol": { "color": "#79c0ff" },
+    "function": { "color": "#d2a8ff" }, "constructor": { "color": "#ffa657" }, "type": { "color": "#ffa657" }, "enum": { "color": "#ffa657" },
+    "number": { "color": "#79c0ff" }, "boolean": { "color": "#79c0ff" }, "constant": { "color": "#79c0ff" },
+    "property": { "color": "#79c0ff" }, "attribute": { "color": "#79c0ff" }, "label": { "color": "#79c0ff" },
+    "tag": { "color": "#7ee787" }, "tag.doctype": { "color": "#8b949e" },
+    "variable": { "color": "#e6edf3" }, "punctuation": { "color": "#e6edf3" }, "punctuation.bracket": { "color": "#e6edf3" }, "punctuation.delimiter": { "color": "#e6edf3" }, "punctuation.special": { "color": "#ff7b72" },
+    "title": { "color": "#79c0ff", "font_weight": 700 }, "emphasis": { "font_style": "italic" }, "emphasis.strong": { "font_weight": 700 },
+    "link_text": { "color": "#a5d6ff" }, "link_uri": { "color": "#79c0ff" }, "text.literal": { "color": "#a5d6ff" }, "embedded": { "color": "#e6edf3" }
+  } } }

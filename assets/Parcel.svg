@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+ <defs>
+  <path id="body" d="M512.00,100.00 L684.34,100.00 C753.35,100.00 787.85,100.00 824.99,111.74 C865.55,126.51 897.49,158.45 912.26,199.01 C924.00,236.15 924.00,270.65 924.00,339.66 L924.00,684.34 C924.00,753.35 924.00,787.85 912.26,824.99 C897.49,865.55 865.55,897.49 824.99,912.26 C787.85,924.00 753.35,924.00 684.34,924.00 L339.66,924.00 C270.65,924.00 236.15,924.00 199.01,912.26 C158.45,897.49 126.51,865.55 111.74,824.99 C100.00,787.85 100.00,753.35 100.00,684.34 L100.00,339.66 C100.00,270.65 100.00,236.15 111.74,199.01 C126.51,158.45 158.45,126.51 199.01,111.74 C236.15,100.00 270.65,100.00 339.66,100.00 Z"/>
+  <clipPath id="bodyClip"><use href="#body"/></clipPath>
+  <linearGradient id="bg" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#fdfdfe"/><stop offset=".55" stop-color="#eeeef0"/><stop offset="1" stop-color="#dedee2"/>
+  </linearGradient>
+  <radialGradient id="sheen" cx="512" cy="150" r="620" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="edge" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#fff" stop-opacity="1"/><stop offset=".5" stop-color="#fff" stop-opacity=".25"/><stop offset="1" stop-color="#000" stop-opacity=".10"/>
+  </linearGradient>
+  <linearGradient id="ink" x1="0" y1="230" x2="0" y2="800" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#55565c"/><stop offset="1" stop-color="#1c1d20"/>
+  </linearGradient>
+  <linearGradient id="face" x1="0" y1="300" x2="0" y2="720" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#f6f6f8"/><stop offset="1" stop-color="#d9d9dd"/>
+  </linearGradient>
+  <filter id="drop" x="-10%" y="-10%" width="120%" height="125%" color-interpolation-filters="sRGB">
+    <feGaussianBlur in="SourceAlpha" stdDeviation="14" result="b1"/>
+    <feOffset in="b1" dy="14" result="o1"/>
+    <feComponentTransfer in="o1" result="s1"><feFuncA type="linear" slope=".28"/></feComponentTransfer>
+    <feGaussianBlur in="SourceAlpha" stdDeviation="3" result="b2"/>
+    <feOffset in="b2" dy="3" result="o2"/>
+    <feComponentTransfer in="o2" result="s2"><feFuncA type="linear" slope=".22"/></feComponentTransfer>
+    <feMerge><feMergeNode in="s1"/><feMergeNode in="s2"/><feMergeNode in="SourceGraphic"/></feMerge>
+  </filter>
+  <!-- glyph: soft cast shadow + top bevel highlight + bottom inner shade -->
+  <filter id="glyph" x="-20%" y="-20%" width="140%" height="150%" color-interpolation-filters="sRGB">
+    <feGaussianBlur in="SourceAlpha" stdDeviation="10" result="gb"/>
+    <feOffset in="gb" dy="10" result="go"/>
+    <feComponentTransfer in="go" result="gs"><feFuncA type="linear" slope=".30"/></feComponentTransfer>
+    <feFlood flood-color="#fff" flood-opacity=".38" result="w"/>
+    <feComposite in="w" in2="SourceAlpha" operator="out" result="wout"/>
+    <feOffset in="wout" dy="5" result="woff"/>
+    <feGaussianBlur in="woff" stdDeviation="2.5" result="wblur"/>
+    <feComposite in="wblur" in2="SourceAlpha" operator="in" result="hi"/>
+    <feFlood flood-color="#000" flood-opacity=".35" result="k"/>
+    <feComposite in="k" in2="SourceAlpha" operator="out" result="kout"/>
+    <feOffset in="kout" dy="-5" result="koff"/>
+    <feGaussianBlur in="koff" stdDeviation="3" result="kblur"/>
+    <feComposite in="kblur" in2="SourceAlpha" operator="in" result="lo"/>
+    <feMerge><feMergeNode in="gs"/><feMergeNode in="SourceGraphic"/><feMergeNode in="hi"/><feMergeNode in="lo"/></feMerge>
+  </filter>
+  <!-- recessed-but-lit face: inner shadow from the rim on top, bright lip at bottom -->
+  <filter id="faceF" x="-10%" y="-10%" width="120%" height="120%" color-interpolation-filters="sRGB">
+    <feFlood flood-color="#000" flood-opacity=".28" result="k"/>
+    <feComposite in="k" in2="SourceAlpha" operator="out" result="kout"/>
+    <feOffset in="kout" dy="9" result="koff"/>
+    <feGaussianBlur in="koff" stdDeviation="8" result="kblur"/>
+    <feComposite in="kblur" in2="SourceAlpha" operator="in" result="sh"/>
+    <feFlood flood-color="#fff" flood-opacity=".9" result="w"/>
+    <feComposite in="w" in2="SourceAlpha" operator="out" result="wout"/>
+    <feOffset in="wout" dy="-4" result="woff"/>
+    <feGaussianBlur in="woff" stdDeviation="2" result="wblur"/>
+    <feComposite in="wblur" in2="SourceAlpha" operator="in" result="hi"/>
+    <feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="sh"/><feMergeNode in="hi"/></feMerge>
+  </filter>
+
+  <path id="pglyph" fill-rule="nonzero" d="M306 442 L398 442 L398 744.0 A46.0 46.0 0 0 1 306 744.0 Z M306 442 A206 206 0 1 1 718 442 A206 206 0 1 1 306 442 Z"/>
+  <clipPath id="pclip"><use href="#pglyph"/></clipPath>
+  <linearGradient id="inkTo
+
+SpaceOnUse">
+    <stop offset="0" stop-color="#0f1012"/><stop offset="1" stop-color="#050506"/>
+  </linearGradient>
+  <radialGradient id="spec" cx="420" cy="300" r="330" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#fff" stop-opacity=".42"/><stop offset=".45" stop-color="#fff" stop-opacity=".10"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+  </radialGradient>
+  <filter id="cast" x="-25%" y="-20%" width="150%" height="160%" color-interpolation-filters="sRGB">
+    <feGaussianBlur in="SourceAlpha" stdDeviation="16" result="b"/>
+    <feOffset in="b" dx="0" dy="26" result="o"/>
+    <feComponentTransfer in="o"><feFuncA type="linear" slope=".38"/></feComponentTransfer>
+  </filter>
+  <filter id="rim" x="-10%" y="-10%" width="120%" height="120%" color-interpolation-filters="sRGB">
+    <feFlood flood-color="#fff" flood-opacity=".55" result="w"/>
+    <feComposite in="w" in2="SourceAlpha" operator="out" result="wout"/>
+    <feOffset in="wout" dy="3" result="woff"/>
+    <feGaussianBlur in="woff" stdDeviation="1.4" result="wb"/>
+    <feComposite in="wb" in2="SourceAlpha" operator="in"/>
+  </filter>
+  <filter id="hole" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB">
+    <feFlood flood-color="#000" flood-opacity=".45" result="k"/>
+    <feComposite in="k" in2="SourceAlpha" operator="out" result="kout"/>
+    <feOffset in="kout" dy="16" result="koff"/>
+    <feGaussianBlur in="koff" stdDeviation="9" result="kb"/>
+    <feComposite in="kb" in2="SourceAlpha" operator="in" result="sh"/>
+    <feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="sh"/></feMerge>
+  </filter>
+  <linearGradient id="inkTop" x1="0" y1="236" x2="0" y2="790" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#6e7078"/><stop offset=".35" stop-color="#3a3c42"/><stop offset="1" stop-color="#17181b"/>
+  </linearGradient>
+  <linearGradient id="inkSide" x1="0" y1="236" x2="0" y2="810" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#0f1012"/><stop offset="1" stop-color="#050506"/>
+  </linearGradient>
+ </defs>
+  <g filter="url(#drop)"><use href="#body" fill="url(#bg)"/></g>
+  <g clip-path="url(#bodyClip)">
+    <use href="#body" fill="url(#sheen)" opacity=".7"/>
+    <use href="#body" fill="none" stroke="url(#edge)" stroke-width="6"/>
+  </g>
+
+  <!-- p: a raised piece with depth -->
+  <use href="#pglyph" fill="#000" filter="url(#cast)"/>
+  <use href="#pglyph" transform="translate(0,22)" fill="url(#inkSide)"/>
+  <use href="#pglyph" transform="translate(0,20)" fill="url(#inkSide)"/>
+  <use href="#pglyph" transform="translate(0,18)" fill="url(#inkSide)"/>
+  <use href="#pglyph" transform="translate(0,16)" fill="url(#inkSide)"/>
+  <use href="#pglyph" transform="translate(0,14)" fill="url(#inkSide)"/>
+  <use href="#pglyph" transform="translate(0,12)" fill="url(#inkSide)"/>
+  <use href="#pglyph" transform="translate(0,10)" fill="url(#inkSide)"/>
+  <use href="#pglyph" transform="translate(0,8)" fill="url(#inkSide)"/>
+  <use href="#pglyph" transform="translate(0,6)" fill="url(#inkSide)"/>
+  <use href="#pglyph" transform="translate(0,4)" fill="url(#inkSide)"/>
+  <use href="#pglyph" transform="translate(0,2)" fill="url(#inkSide)"/>
+  <use href="#pglyph" fill="url(#inkTop)"/>
+  <use href="#pglyph" fill="url(#spec)"/>
+  <use href="#pglyph" fill="#fff" filter="url(#rim)"/>
+  <circle cx="512" cy="442" r="114" fill="url(#face)" filter="url(#hole)"/>
+
+</svg>

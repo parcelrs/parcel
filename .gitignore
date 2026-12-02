@@ -1,0 +1,23 @@
+# Rust
+target/
+**/*.rs.bk
+*.pdb
+
+# Build outputs
+/dist/
+*.dmg
+*.app/
+*.tar.gz
+*.zip
+
+# Local tooling and editors
+.vscode/
+.idea/
+*.swp
+*.log
+.env
+.env.*
+
+# macOS
+.DS_Store
+._*
