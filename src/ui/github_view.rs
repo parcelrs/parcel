@@ -83,6 +83,7 @@ impl Workspace {
                 match now.map(|c| (c.state, c)) {
                     Some((CheckState::Passing, _)) => news.push(format!("Checks passed on {branch}")),
                     Some((CheckState::Failing, c)) => news.push(format!("Checks failed on {branch}: {}", c.name)),
+                    Some((CheckState::Stopped, _)) => news.push(format!("Checks were cancelled on {branch}")),
                     _ => {}
                 }
             }
@@ -240,6 +241,7 @@ pub(super) fn check_icon(state: CheckState, size: f32, p: &Palette) -> AnyElemen
         CheckState::Pending => super::icons::spinner(size, p.warning).into_any_element(),
         CheckState::Passing => Icon::new(IconName::CircleCheck).size(px(size)).text_color(p.success).into_any_element(),
         CheckState::Failing => Icon::new(IconName::CircleX).size(px(size)).text_color(p.danger).into_any_element(),
+        CheckState::Stopped => Icon::new(IconName::CircleMinus).size(px(size)).text_color(p.muted).into_any_element(),
     }
 }
 

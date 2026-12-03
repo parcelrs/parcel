@@ -28,3 +28,4 @@ Parcel is a native Rust app built on GPUI (`gpui-pre`) and `gpui-component`.
 - Write for macOS, Windows and Linux even when only macOS is tested.
 - Never force passwords to be saved; imports stay under the user's control.
 - Commit only when asked; no co-author or tool attribution lines in commits.
+- Commit subjects follow the update manifest's release-note kinds (`docs/RELEASING.md`): `new:`, `fixed:`, `faster:` or `improved:`, then one plain line a user would understand (`fixed: deleting a worktree warns about commits only its branch has`). A short paragraph may follow. They describe what changed in the app, nothing else.

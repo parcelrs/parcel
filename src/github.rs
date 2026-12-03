@@ -7,7 +7,14 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckState { Pending, Passing, Failing }
+pub enum CheckState {
+    Pending,
+    Passing,
+    Failing,
+    /// Cancelled before a verdict (a newer push replaced it, the runner never came, someone stopped it): not a
+    /// failure of the code, so it is neither red nor offered to an agent to "fix".
+    Stopped,
+}
 
 /// Checks of one commit, summed up.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,6 +23,7 @@ pub struct Checks {
     pub total: usize,
     pub failed: usize,
     pub pending: usize,
+    pub stopped: usize,
     /// The first failing (else running, else any) check's name and page.
     pub name: String,
     pub url: Option<String>,
@@ -28,6 +36,8 @@ impl Checks {
             CheckState::Passing => "Checks passing".into(),
             CheckState::Pending => format!("{} of {} checks running", self.pending, self.total),
             CheckState::Failing => format!("{} of {} checks failing", self.failed, self.total),
+            CheckState::Stopped if self.stopped >= self.total => "Checks cancelled".into(),
+            CheckState::Stopped => format!("{} of {} checks cancelled", self.stopped, self.total),
         }
     }
 }
@@ -199,8 +209,8 @@ fn viewer(gh: &Path, root: &Path) -> Option<String> {
 /// Sums up checks from `statusCheckRollup` (CheckRun: status + conclusion; StatusContext: state) or from
 /// workflow runs (status + conclusion, lowercase).
 fn summarize<'a>(items: impl Iterator<Item = &'a Value>) -> Option<Checks> {
-    let (mut total, mut failed, mut pending) = (0, 0, 0);
-    let (mut fail_at, mut pending_at, mut any_at): (Option<(String, Option<String>)>, Option<(String, Option<String>)>, Option<(String, Option<String>)>) = (None, None, None);
+    let (mut total, mut failed, mut pending, mut stopped) = (0, 0, 0, 0);
+    let (mut fail_at, mut pending_at, mut stop_at, mut any_at): (Option<(String, Option<String>)>, Option<(String, Option<String>)>, Option<(String, Option<String>)>, Option<(String, Option<String>)>) = (None, None, None, None);
     for v in items {
         let up = |k: &str| v[k].as_str().unwrap_or_default().to_ascii_uppercase();
         let (status, conclusion, state) = (up("status"), up("conclusion"), up("state"));
@@ -209,16 +219,18 @@ fn summarize<'a>(items: impl Iterator<Item = &'a Value>) -> Option<Checks> {
         // Skipped and neutral checks don't count either way.
         if matches!(conclusion.as_str(), "SKIPPED" | "NEUTRAL") { continue; }
         total += 1;
-        let is_fail = matches!(conclusion.as_str(), "FAILURE" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE") || matches!(state.as_str(), "FAILURE" | "ERROR");
-        let is_pending = !is_fail && ((!status.is_empty() && status != "COMPLETED") || matches!(state.as_str(), "PENDING" | "EXPECTED"));
+        let is_fail = matches!(conclusion.as_str(), "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE") || matches!(state.as_str(), "FAILURE" | "ERROR");
+        let is_stopped = !is_fail && conclusion == "CANCELLED";
+        let is_pending = !is_fail && !is_stopped && ((!status.is_empty() && status != "COMPLETED") || matches!(state.as_str(), "PENDING" | "EXPECTED"));
         if is_fail { failed += 1; fail_at.get_or_insert((name.clone(), url.clone())); }
+        else if is_stopped { stopped += 1; stop_at.get_or_insert((name.clone(), url.clone())); }
         else if is_pending { pending += 1; pending_at.get_or_insert((name.clone(), url.clone())); }
         any_at.get_or_insert((name, url));
     }
     if total == 0 { return None; }
-    let state = if failed > 0 { CheckState::Failing } else if pending > 0 { CheckState::Pending } else { CheckState::Passing };
-    let (name, url) = fail_at.or(pending_at).or(any_at).unwrap_or_default();
-    Some(Checks { state, total, failed, pending, name, url })
+    let state = if failed > 0 { CheckState::Failing } else if pending > 0 { CheckState::Pending } else if stopped > 0 { CheckState::Stopped } else { CheckState::Passing };
+    let (name, url) = fail_at.or(pending_at).or(stop_at).or(any_at).unwrap_or_default();
+    Some(Checks { state, total, failed, pending, stopped, name, url })
 }
 
 fn review(v: &Value) -> Review {
@@ -253,9 +265,21 @@ fn parse_prs(json: &str, me: Option<&str>) -> Vec<Pr> {
 }
 
 /// Checks of the branch's newest pushed commit, from its workflow runs (newest first).
-fn parse_runs(json: &str) -> Option<Checks> {
+/// How long a pushed commit may go without a run of its own before the older runs' result is shown as it is: GitHub
+/// takes a few seconds to start one.
+const RUN_STARTS_SECS: i64 = 180;
+
+/// The runs of the newest commit that has any. `tip` is the branch's pushed commit and when it was made: just after
+/// a push, GitHub has no run for it yet, and the previous commit's (red, perhaps) result must not stand for it, so
+/// the checks read as starting until its run shows up.
+fn parse_runs(json: &str, tip: Option<(&str, i64)>, now: i64) -> Option<Checks> {
     let Ok(Value::Array(runs)) = serde_json::from_str::<Value>(json) else { return None };
     let sha = runs.first()?["headSha"].as_str()?.to_string();
+    if let Some((tip_sha, made)) = tip {
+        if tip_sha != sha && now - made < RUN_STARTS_SECS {
+            return Some(Checks { state: CheckState::Pending, total: 1, failed: 0, pending: 1, stopped: 0, name: "starting".into(), url: None });
+        }
+    }
     // A workflow re-run keeps its name: only the newest run of each workflow counts.
     let mut seen = std::collections::HashSet::new();
     summarize(runs.iter().filter(|r| r["headSha"].as_str() == Some(sha.as_str())).filter(|r| seen.insert(r["workflowName"].as_str().unwrap_or_default().to_string())))
@@ -308,7 +332,13 @@ pub fn snapshot(root: &Path, branch: Option<&str>) -> Option<Snapshot> {
     };
     let branch_checks = branch.filter(|b| !b.is_empty() && *b != "HEAD")
         .and_then(|b| run(&gh, root, &["run", "list", "--branch", b, "--limit", "20", "--json", "status,conclusion,headSha,workflowName,url,name"]).ok())
-        .and_then(|json| parse_runs(&json));
+        .and_then(|json| {
+            // The pushed commit and its time, for `parse_runs`.
+            let tip = quiet("git").args(["log", "-1", "--format=%H %ct", "@{u}"]).current_dir(root).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()
+                .filter(|o| o.status.success()).and_then(|o| { let t = String::from_utf8_lossy(&o.stdout).to_string(); let (h, c) = t.trim().split_once(' ')?; Some((h.to_string(), c.parse::<i64>().ok()?)) });
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            parse_runs(&json, tip.as_ref().map(|(h, c)| (h.as_str(), *c)), now)
+        });
     let issues = run(&gh, root, &["issue", "list", "--state", "open", "--limit", "30", "--json", "number,title,url,assignees,labels"]).map(|j| parse_issues(&j, me.as_deref())).unwrap_or_default();
     let merged = run(&gh, root, &["pr", "list", "--state", "merged", "--limit", "40", "--json", "number,headRefName,baseRefName,isCrossRepository"]).map(|j| parse_merged(&j)).unwrap_or_default();
     let merge_methods = run(&gh, root, &["repo", "view", "--json", "squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed,viewerDefaultMergeMethod"]).ok()
@@ -384,8 +414,33 @@ mod tests {
             {"headSha":"b","workflowName":"CI","status":"completed","conclusion":"failure"},
             {"headSha":"b","workflowName":"Lint","status":"completed","conclusion":"success"},
             {"headSha":"a","workflowName":"CI","status":"completed","conclusion":"failure"}]"#;
-        let c = parse_runs(json).unwrap();
+        let c = parse_runs(json, None, 0).unwrap();
         assert_eq!((c.state, c.total, c.pending), (CheckState::Pending, 2, 1));
+    }
+
+    #[test]
+    fn a_cancelled_run_is_not_a_failure() {
+        let json = r#"[{"headSha":"b","workflowName":"CI","status":"completed","conclusion":"cancelled"}]"#;
+        let c = parse_runs(json, None, 0).unwrap();
+        assert_eq!((c.state, c.total, c.failed, c.stopped), (CheckState::Stopped, 1, 0, 1));
+        assert_eq!(c.label(), "Checks cancelled");
+        // A real failure next to it still decides.
+        let both = r#"[{"headSha":"b","workflowName":"CI","status":"completed","conclusion":"cancelled"},
+            {"headSha":"b","workflowName":"Lint","status":"completed","conclusion":"failure"}]"#;
+        assert_eq!(parse_runs(both, None, 0).unwrap().state, CheckState::Failing);
+    }
+
+    #[test]
+    fn just_after_a_push_the_old_result_does_not_stand_for_the_new_commit() {
+        let json = r#"[{"headSha":"old","workflowName":"CI","status":"completed","conclusion":"failure"}]"#;
+        // The pushed commit is seconds old and has no run yet: starting.
+        let c = parse_runs(json, Some(("new", 1000)), 1010).unwrap();
+        assert_eq!((c.state, c.name.as_str()), (CheckState::Pending, "starting"));
+        // Long after, a commit with no run of its own (CI skipped it) shows the last result as before.
+        assert_eq!(parse_runs(json, Some(("new", 1000)), 1000 + RUN_STARTS_SECS + 1).unwrap().state, CheckState::Failing);
+        // Its own run is there: that one counts.
+        let own = r#"[{"headSha":"new","workflowName":"CI","status":"in_progress","conclusion":""},{"headSha":"old","workflowName":"CI","status":"completed","conclusion":"failure"}]"#;
+        assert_eq!(parse_runs(own, Some(("new", 1000)), 1010).unwrap().state, CheckState::Pending);
     }
 
     #[test]
