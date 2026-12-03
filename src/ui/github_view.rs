@@ -57,7 +57,7 @@ impl Workspace {
                 // Whether branches' upstreams are gone (merged and deleted on GitHub) shows in the ship button.
                 if ws.current().map(|p| &p.root) == Some(&root) { ws.branch_track = track; }
                 match snap {
-                    Some(s) => { ws.announce_github(&root, branch.as_deref(), &s, cx); ws.github.insert(root, s); }
+                    Some(s) => { ws.announce_github(&root, branch.as_deref(), &s, cx); ws.github.insert(root, s); if ws.right_tab == RightTab::Tests { ws.refresh_ci(false, cx); } }
                     None => { ws.github.remove(&root); }
                 }
                 cx.notify();
@@ -121,7 +121,7 @@ impl Workspace {
         let branch = self.git_status.as_ref().and_then(|s| s.branch.clone()).unwrap_or_default();
         let mut col = v_flex().w_full().gap(px(2.));
         if let Some(c) = snap.checks_for(&branch) {
-            col = col.child(checks_row("gh-branch-checks", c, &format!("on {branch}"), ui, p));
+            col = col.child(checks_row("gh-branch-checks", c, &format!("on {branch}"), ui, p, Some(show_tests(cx.entity().downgrade()))));
         }
         // Yours, the branch's, and those asked of you; the branch's first.
         let mut prs: Vec<&Pr> = snap.prs.iter().filter(|x| x.branch == branch || x.mine || x.asks_me).collect();
@@ -161,7 +161,7 @@ impl Workspace {
         }
         if let Some(c) = self.branch_checks() {
             let branch = status.branch.clone().unwrap_or_default();
-            return Some(checks_row("ship-checks", c, &format!("on {branch}"), ui, p).into_any_element());
+            return Some(checks_row("ship-checks", c, &format!("on {branch}"), ui, p, Some(show_tests(this.clone()))).into_any_element());
         }
         let base = self.base_branch();
         let branch = status.branch.clone()?;
@@ -246,15 +246,23 @@ pub(super) fn check_icon(state: CheckState, size: f32, p: &Palette) -> AnyElemen
 }
 
 /// "✓ Checks passing on main · build" — opens the check's page.
-fn checks_row(id: &'static str, c: &Checks, place: &str, ui: f32, p: &Palette) -> Stateful<Div> {
+/// With `go`, a click opens it (the Tests tab, where the jobs are); without, the check's page on GitHub.
+type Go = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+fn checks_row(id: &'static str, c: &Checks, place: &str, ui: f32, p: &Palette, go: Option<Go>) -> Stateful<Div> {
     let small = (ui - 1.5).max(10.);
-    let url = c.url.clone();
+    let url = if go.is_some() { None } else { c.url.clone() };
     let color = match c.state { CheckState::Failing => p.danger, _ => p.muted };
     h_flex().id(id).min_w_0().h(px(24.)).px_2().gap_1p5().rounded(px(6.)).text_size(px(small)).text_color(color)
         .child(check_icon(c.state, 12., p))
         .child(div().flex_shrink_0().child(format!("{} {place}", c.label())))
         .when(!c.name.is_empty() && c.state != CheckState::Passing, |d| d.child(div().min_w_0().truncate().text_color(p.faint).child(format!("· {}", c.name))))
         .when_some(url, |d, url| d.cursor_pointer().hover(|d| d.bg(p.hover)).tip("Open on GitHub").on_click(move |_, _, cx| cx.open_url(&url)))
+        .when_some(go, |d, go| d.cursor_pointer().hover(|d| d.bg(p.hover)).tip("Show the jobs and what failed").on_click(go))
+}
+
+/// Opens the Tests tab of the right panel.
+fn show_tests(this: WeakEntity<Workspace>) -> Go {
+    Box::new(move |_, _, cx| { let _ = this.update(cx, |ws, cx| ws.set_right_tab(RightTab::Tests, cx)); })
 }
 
 fn review_color(pr: &Pr, p: &Palette) -> Hsla {

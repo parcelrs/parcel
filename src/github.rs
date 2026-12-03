@@ -174,7 +174,10 @@ fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 /// Runs `gh` in `root` with a time limit, never prompting. stdout on success, else the first line of stderr.
-fn run(gh: &Path, root: &Path, args: &[&str]) -> Result<String, String> {
+fn run(gh: &Path, root: &Path, args: &[&str]) -> Result<String, String> { run_for(gh, root, args, 20) }
+
+/// `run` with its own patience (seconds): a CI log is big.
+fn run_for(gh: &Path, root: &Path, args: &[&str], seconds: u64) -> Result<String, String> {
     let mut child = quiet(gh).args(args).current_dir(root)
         .env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env("NO_COLOR", "1").env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
@@ -183,7 +186,7 @@ fn run(gh: &Path, root: &Path, args: &[&str]) -> Result<String, String> {
     let mut err_pipe = child.stderr.take();
     let reader = std::thread::spawn(move || { use std::io::Read as _; let mut s = String::new(); if let Some(p) = out_pipe.as_mut() { let _ = p.read_to_string(&mut s); } s });
     let err_reader = std::thread::spawn(move || { use std::io::Read as _; let mut s = String::new(); if let Some(p) = err_pipe.as_mut() { let _ = p.read_to_string(&mut s); } s });
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -283,6 +286,78 @@ fn parse_runs(json: &str, tip: Option<(&str, i64)>, now: i64) -> Option<Checks> 
     // A workflow re-run keeps its name: only the newest run of each workflow counts.
     let mut seen = std::collections::HashSet::new();
     summarize(runs.iter().filter(|r| r["headSha"].as_str() == Some(sha.as_str())).filter(|r| seen.insert(r["workflowName"].as_str().unwrap_or_default().to_string())))
+}
+
+/// One job of a CI run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CiJob { pub name: String, pub state: CheckState, pub url: String, pub seconds: Option<u64> }
+
+/// One workflow run of a commit, with its jobs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CiRun { pub id: u64, pub workflow: String, pub sha: String, pub url: String, pub state: CheckState, pub jobs: Vec<CiJob> }
+
+/// Seconds since the epoch of "2026-12-03T13:22:01Z".
+fn iso_secs(s: &str) -> Option<i64> {
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d, h, mi, sec) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    // Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
+    let (y, m2) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m2 + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + sec)
+}
+
+fn job_state(status: &str, conclusion: &str) -> Option<CheckState> {
+    Some(match (status, conclusion) {
+        (s, _) if s != "completed" => CheckState::Pending,
+        (_, "success") => CheckState::Passing,
+        (_, "skipped" | "neutral") => return None,
+        (_, "cancelled") => CheckState::Stopped,
+        _ => CheckState::Failing,
+    })
+}
+
+/// The jobs of `gh run view --json jobs`; skipped ones are left out.
+fn parse_jobs(json: &str) -> Vec<CiJob> {
+    let Ok(v) = serde_json::from_str::<Value>(json) else { return vec![] };
+    v["jobs"].as_array().into_iter().flatten().filter_map(|j| {
+        let state = job_state(j["status"].as_str().unwrap_or_default(), j["conclusion"].as_str().unwrap_or_default())?;
+        let seconds = iso_secs(j["startedAt"].as_str().unwrap_or_default()).zip(iso_secs(j["completedAt"].as_str().unwrap_or_default())).and_then(|(a, b)| u64::try_from(b - a).ok()).filter(|s| *s > 0);
+        Some(CiJob { name: j["name"].as_str()?.to_string(), state, url: j["url"].as_str().unwrap_or_default().to_string(), seconds })
+    }).collect()
+}
+
+/// The newest commit's workflow runs on the branch (the newest run of each workflow, as `parse_runs` counts them),
+/// each with its jobs. Blocking: call in the background.
+pub fn ci_runs(root: &Path, branch: &str) -> Result<Vec<CiRun>, String> {
+    let gh = gh().ok_or("The gh CLI isn't installed (brew install gh).")?;
+    let json = run(&gh, root, &["run", "list", "--branch", branch, "--limit", "20", "--json", "databaseId,headSha,status,conclusion,workflowName,url"])?;
+    let Ok(Value::Array(runs)) = serde_json::from_str::<Value>(&json) else { return Ok(vec![]) };
+    let Some(sha) = runs.first().and_then(|r| r["headSha"].as_str()).map(String::from) else { return Ok(vec![]) };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for r in runs.iter().filter(|r| r["headSha"].as_str() == Some(sha.as_str())).filter(|r| seen.insert(r["workflowName"].as_str().unwrap_or_default().to_string())).take(3) {
+        let Some(id) = r["databaseId"].as_u64() else { continue };
+        let jobs = run(&gh, root, &["run", "view", &id.to_string(), "--json", "jobs"]).map(|j| parse_jobs(&j)).unwrap_or_default();
+        let state = job_state(r["status"].as_str().unwrap_or_default(), r["conclusion"].as_str().unwrap_or_default()).unwrap_or(CheckState::Passing);
+        out.push(CiRun { id, workflow: r["workflowName"].as_str().unwrap_or("CI").to_string(), sha: sha.clone(), url: r["url"].as_str().unwrap_or_default().to_string(), state, jobs });
+    }
+    Ok(out)
+}
+
+/// The log of a run's failed jobs (`job<TAB>step<TAB>line`, see `testrun::parse_log`). GitHub gives it only once the
+/// whole run has finished. Blocking.
+pub fn failed_log(root: &Path, run_id: u64) -> Result<String, String> {
+    let gh = gh().ok_or("The gh CLI isn't installed (brew install gh).")?;
+    run_for(&gh, root, &["run", "view", &run_id.to_string(), "--log-failed"], 90)
+}
+
+/// Runs a run's failed jobs again. Blocking.
+pub fn rerun_failed(root: &Path, run_id: u64) -> Result<String, String> {
+    let gh = gh().ok_or("The gh CLI isn't installed (brew install gh).")?;
+    run(&gh, root, &["run", "rerun", &run_id.to_string(), "--failed"]).map(|_| "Running the failed jobs again".to_string())
 }
 
 fn parse_merged(json: &str) -> Vec<MergedPr> {
@@ -441,6 +516,24 @@ mod tests {
         // Its own run is there: that one counts.
         let own = r#"[{"headSha":"new","workflowName":"CI","status":"in_progress","conclusion":""},{"headSha":"old","workflowName":"CI","status":"completed","conclusion":"failure"}]"#;
         assert_eq!(parse_runs(own, Some(("new", 1000)), 1010).unwrap().state, CheckState::Pending);
+    }
+
+    #[test]
+    fn jobs_have_a_state_and_a_duration_and_skipped_ones_are_left_out() {
+        let json = r#"{"jobs":[
+            {"name":"ubuntu-latest","status":"completed","conclusion":"success","url":"u1","startedAt":"2026-12-03T13:22:01Z","completedAt":"2026-12-03T13:24:11Z"},
+            {"name":"windows-latest","status":"completed","conclusion":"failure","url":"u2","startedAt":"2026-12-03T13:22:01Z","completedAt":"2026-12-03T13:31:55Z"},
+            {"name":"macos-latest","status":"completed","conclusion":"cancelled","url":"u3","startedAt":"0001-01-01T00:00:00Z","completedAt":"0001-01-01T00:00:00Z"},
+            {"name":"docs","status":"completed","conclusion":"skipped","url":"u4"},
+            {"name":"lint","status":"in_progress","conclusion":"","url":"u5","startedAt":"2026-12-03T13:22:01Z","completedAt":"0001-01-01T00:00:00Z"}]}"#;
+        let jobs = parse_jobs(json);
+        assert_eq!(jobs.iter().map(|j| (j.name.as_str(), j.state)).collect::<Vec<_>>(),
+            [("ubuntu-latest", CheckState::Passing), ("windows-latest", CheckState::Failing), ("macos-latest", CheckState::Stopped), ("lint", CheckState::Pending)]);
+        assert_eq!((jobs[0].seconds, jobs[1].seconds), (Some(130), Some(594)));
+        // A job that never started has no duration.
+        assert_eq!(jobs[2].seconds, None);
+        assert_eq!(iso_secs("1970-01-02T00:00:01Z"), Some(86_401));
+        assert_eq!(iso_secs("2026-12-03T00:00:00Z"), Some(1_796_256_000));
     }
 
     #[test]

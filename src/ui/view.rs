@@ -2508,7 +2508,7 @@ impl Workspace {
     }
 
     /// Tabs whose list is virtual (`uniform_list`) and scrolls itself.
-    fn right_tab_virtual(&self) -> bool { matches!(self.right_tab, RightTab::Changes | RightTab::Files) }
+    fn right_tab_virtual(&self) -> bool { matches!(self.shown_right_tab(), RightTab::Changes | RightTab::Files) }
 
     fn render_center(&self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bottom_h = px(self.state.layout.bottom_height.unwrap_or(260.));
@@ -3120,12 +3120,14 @@ impl Workspace {
     fn render_right(&self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = self.right_ui();
         // Tabs with one highlight that slides to the chosen tab, stretching a little on the way.
-        let idx = |t: RightTab| match t { RightTab::Files => 0usize, RightTab::Changes => 1, RightTab::History => 2 };
+        let tabs = self.right_tabs();
+        let tab = self.shown_right_tab();
+        let idx = |t: RightTab| tabs.iter().position(|x| *x == t).unwrap_or(0);
         let b = *self.seg_bounds.borrow();
-        let rel = |i: usize| (b[i].0 - b[3].0, b[i].1);
+        let rel = |i: usize| (b[i].0 - b[4].0, b[i].1);
         let (last, mut slide) = self.seg_slide.get();
-        let (tx, tw) = rel(idx(self.right_tab));
-        if last != self.right_tab && b[idx(last)].1 > 0. {
+        let (tx, tw) = rel(idx(tab));
+        if last != tab && b[idx(last)].1 > 0. {
             let (fx, fw) = rel(idx(last));
             slide = Some((std::time::Instant::now(), fx, fw));
         }
@@ -3142,23 +3144,24 @@ impl Workspace {
             }
             None => (tx, tw),
         };
-        self.seg_slide.set((self.right_tab, slide));
-        let measure = |i: usize, bounds: std::rc::Rc<std::cell::RefCell<[(f32, f32); 4]>>| canvas(move |bb, window, _| {
+        self.seg_slide.set((tab, slide));
+        let measure = |i: usize, bounds: std::rc::Rc<std::cell::RefCell<[(f32, f32); 5]>>| canvas(move |bb, window, _| {
             let v = (f32::from(bb.origin.x), f32::from(bb.size.width));
             let mut cur = bounds.borrow_mut();
             if (cur[i].0 - v.0).abs() > 0.5 || (cur[i].1 - v.1).abs() > 0.5 { cur[i] = v; window.refresh(); }
         }, |_, _, _, _| {}).absolute().top_0().left_0().size_full();
+        let shown = tab;
         let seg = |id: &'static str, label: String, tab: RightTab, cx: &mut Context<Self>| {
-            let active = self.right_tab == tab;
+            let active = shown == tab;
             div().id(id).relative().px_2().h(px(24.)).flex().items_center().rounded(px(6.)).text_size(px(ui - 1.)).cursor_pointer()
                 .child(measure(idx(tab), self.seg_bounds.clone()))
                 .when(active, |d| d.text_color(p.text))
                 .when(!active, |d| d.text_color(p.muted).hover(|d| d.text_color(p.text)))
                 // Counts in the label ("Changes 21", "↓3 ↑2") roll in as they change.
-                .child(ticker(id, &label)).on_click(cx.listener(move |ws, _, _, cx| { ws.right_tab = tab; cx.notify(); }))
+                .child(ticker(id, &label)).on_click(cx.listener(move |ws, _, _, cx| ws.set_right_tab(tab, cx)))
         };
-        let header = h_flex().relative().w_full().min_w_0().flex_shrink_0().justify_center().px_2().h(px(34.)).gap_1()
-            .child(measure(3, self.seg_bounds.clone()))
+        let mut header = h_flex().relative().w_full().min_w_0().flex_shrink_0().justify_center().px_2().h(px(34.)).gap_1()
+            .child(measure(4, self.seg_bounds.clone()))
             .when(w > 0., |d| d.child(div().absolute().top(px(5.)).h(px(24.)).left(px(x)).w(px(w)).rounded(px(6.)).bg(p.card).border_1().border_color(p.border).shadow_xs()))
             .child(seg("rt-files", "Files".into(), RightTab::Files, cx))
             .child(seg("rt-changes", format!("Changes {}", self.changes.len()), RightTab::Changes, cx))
@@ -3171,10 +3174,13 @@ impl Workspace {
                 if self.branch_checks().is_some_and(|c| c.state == crate::github::CheckState::Failing) { label.push_str(" ✕"); }
                 label
             }, RightTab::History, cx));
-        let body = match self.right_tab {
+        // Tests joins them when there is something to run or read.
+        if tabs.contains(&RightTab::Tests) { header = header.child(seg("rt-tests", self.tests_label(), RightTab::Tests, cx)); }
+        let body = match tab {
             RightTab::Files => self.render_files(p, cx).into_any_element(),
             RightTab::Changes => self.render_changes_virtual(p, cx),
             RightTab::History => self.render_history(p, window, cx).into_any_element(),
+            RightTab::Tests => self.render_tests(p, window, cx),
         };
         let picked = self.picked.len();
         let target = self.upload_target().and_then(|id| self.remote(id)).map(|t| t.conn.name.clone());

@@ -17,6 +17,7 @@ mod recovery;
 mod metrics;
 mod git_actions;
 mod github_view;
+mod tests_view;
 mod change_list;
 mod cli_icons;
 mod form;
@@ -58,6 +59,8 @@ actions!(parcel, [EditorLarger, EditorSmaller, EditorResetSize, GoToFolder, Togg
 /// removing its Touch Bar observers from already-closed windows, so it is skipped.
 pub fn quit_app(cx: &mut App) {
     let _ = cx;
+    // A test run's processes are not left behind at work.
+    crate::testrun::kill_all();
     std::process::exit(0);
 }
 
@@ -317,7 +320,7 @@ pub struct Transfer {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum RightTab { Files, Changes, History }
+pub enum RightTab { Files, Changes, History, Tests }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Drag { Left, Right, Bottom }
@@ -467,6 +470,12 @@ pub struct Workspace {
     restoring: bool,
     next_id: u64,
     right_tab: RightTab,
+    /// Each folder's test command (found in the background; None: nothing to run), results and the CI as last read,
+    /// the rows opened in the Tests tab. See `tests_view`.
+    test_plans: HashMap<PathBuf, Option<crate::testrun::Plan>>,
+    tests: HashMap<PathBuf, tests_view::TestState>,
+    tests_ci: HashMap<PathBuf, tests_view::CiState>,
+    tests_open: HashSet<String>,
     tree: HashMap<PathBuf, Vec<LocalEntry>>,
     tree_open: HashSet<PathBuf>,
     picked: HashSet<PathBuf>,
@@ -704,7 +713,7 @@ pub struct Workspace {
     pub(crate) branch_list: Vec<String>,
     pub(crate) default_branch: Option<String>,
     /// Right panel tabs: where each one sits (x, width in window pixels), and the highlight's slide.
-    pub(crate) seg_bounds: std::rc::Rc<std::cell::RefCell<[(f32, f32); 4]>>,
+    pub(crate) seg_bounds: std::rc::Rc<std::cell::RefCell<[(f32, f32); 5]>>,
     pub(crate) seg_slide: std::cell::Cell<(RightTab, Option<(std::time::Instant, f32, f32)>)>,
     /// Right panel content slide after a tab change: (tab last drawn, start and direction).
     pub(crate) right_slide: std::cell::Cell<(RightTab, Option<(std::time::Instant, f32)>)>,
@@ -883,6 +892,10 @@ impl Workspace {
             restoring: false,
             next_id: 1,
             right_tab: RightTab::Files,
+            test_plans: HashMap::new(),
+            tests: HashMap::new(),
+            tests_ci: HashMap::new(),
+            tests_open: HashSet::new(),
             tree: HashMap::new(),
             tree_open: HashSet::new(),
             picked: HashSet::new(),
@@ -1868,6 +1881,7 @@ impl Workspace {
         self.commits.clear();
         let Some(root) = self.current().map(|p| p.root.clone()) else { return };
         self.load_tree(root.clone(), cx);
+        self.detect_tests(root.clone(), false, cx);
         self.scan_deploys(root.clone(), cx);
         self.watch_project(root, cx);
         self.refresh_git(cx);
@@ -3059,11 +3073,13 @@ impl Workspace {
     /// Right panel content offset and opacity: following the fingers during a swipe, then sliding in from
     /// the side of the new tab, as the sidebar does between workspaces. Works for clicks and swipes alike.
     pub(crate) fn right_swipe_offset(&self, window: &mut Window) -> (f32, f32) {
-        let order = |t: RightTab| [RightTab::Files, RightTab::Changes, RightTab::History].iter().position(|x| *x == t).unwrap_or(0) as f32;
+        let tabs = self.right_tabs();
+        let tab = self.shown_right_tab();
+        let order = |t: RightTab| tabs.iter().position(|x| *x == t).unwrap_or(0) as f32;
         let (last, slide) = self.right_slide.get();
-        let slide = if last != self.right_tab {
-            let s = Some((std::time::Instant::now(), (order(self.right_tab) - order(last)).signum()));
-            self.right_slide.set((self.right_tab, s));
+        let slide = if last != tab {
+            let s = Some((std::time::Instant::now(), (order(tab) - order(last)).signum()));
+            self.right_slide.set((tab, s));
             s
         } else { slide };
         if let Some((at, dir)) = slide {
@@ -3073,25 +3089,37 @@ impl Workspace {
                 let e = 1. - (1. - t).powi(3);
                 return (dir * 40. * (1. - e), 0.35 + 0.65 * e);
             }
-            self.right_slide.set((self.right_tab, None));
+            self.right_slide.set((tab, None));
         }
         if self.swipe_right.settling() { window.request_animation_frame(); }
         match self.swipe_right.live() {
             // No tab that way: stay put instead of springing back.
-            Some(x) if (x < 0. && self.right_tab == RightTab::History) || (x > 0. && self.right_tab == RightTab::Files) => (0., 1.),
+            Some(x) if (x < 0. && Some(&tab) == tabs.last()) || (x > 0. && Some(&tab) == tabs.first()) => (0., 1.),
             Some(x) => { let x = x.clamp(-70., 70.); (x * 0.45, 1. - x.abs() / 70. * 0.4) }
             None => (0., 1.),
         }
     }
 
-    /// Two-finger swipe over the right panel switches Files / Changes / History.
+    /// The right panel's tabs: Tests joins when there is something to run or read.
+    pub(crate) fn right_tabs(&self) -> Vec<RightTab> {
+        let mut tabs = vec![RightTab::Files, RightTab::Changes, RightTab::History];
+        if self.tests_visible() { tabs.push(RightTab::Tests); }
+        tabs
+    }
+
+    /// The tab in front: the chosen one, or Files when Tests was chosen where it isn't offered (another project).
+    pub(crate) fn shown_right_tab(&self) -> RightTab {
+        if self.right_tab == RightTab::Tests && !self.tests_visible() { RightTab::Files } else { self.right_tab }
+    }
+
+    /// Two-finger swipe over the right panel switches Files / Changes / History (and Tests).
     pub(crate) fn swipe_right_panel(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) -> bool {
         let (block, fired) = self.swipe_right.feed(ev, 70.);
         if let Some(dir) = fired {
-            let order = [RightTab::Files, RightTab::Changes, RightTab::History];
-            let i = order.iter().position(|t| *t == self.right_tab).unwrap_or(0);
-            let next = if dir > 0 { (i + 1).min(2) } else { i.saturating_sub(1) };
-            if next != i { self.right_tab = order[next]; cx.notify(); }
+            let order = self.right_tabs();
+            let i = order.iter().position(|t| *t == self.shown_right_tab()).unwrap_or(0);
+            let next = if dir > 0 { (i + 1).min(order.len() - 1) } else { i.saturating_sub(1) };
+            if next != i { self.set_right_tab(order[next], cx); }
         }
         if block { cx.notify(); }
         block

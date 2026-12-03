@@ -28,6 +28,7 @@ mod servers;
 mod stack;
 mod store;
 mod suggest;
+mod testrun;
 mod transcript;
 mod notify;
 mod update;
