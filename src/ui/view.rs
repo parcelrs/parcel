@@ -1394,6 +1394,8 @@ impl Workspace {
                 .child(div().w(px(14.)).when(checked, |d| d.child(Icon::new(IconName::Check).size(px(13.)).text_color(p.text))))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(ui)).text_color(p.text).child(b.clone()))
                 .when(remote, |d| d.child(div().text_size(px((ui - 2.).max(10.))).text_color(p.faint).child("remote")))
+                // Checked out in another worktree: choosing it goes there.
+                .when(!base && !checked && self.branch_elsewhere(b).is_some(), |d| d.child(div().flex_shrink_0().text_size(px((ui - 2.).max(10.))).text_color(p.faint).child("other worktree")))
                 // Where a local branch stands: its open pull request, then ahead / behind its upstream, only here,
                 // or deleted on the remote (usually merged).
                 .when_some(self.github_now().and_then(|s| s.pr_for(b)).map(|pr| pr.number), |d, n| d.child(div().flex_shrink_0().text_size(px((ui - 2.).max(10.))).text_color(p.accent).child(format!("#{n}"))))

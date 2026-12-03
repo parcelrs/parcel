@@ -47,7 +47,7 @@ impl RepoStatus {
 fn run(root: &Path, args: &[OsString], timeout: Duration, allow_diff: bool) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.arg("--literal-pathspecs").arg("-C").arg(root).args(args)
-        .env("GIT_TERMINAL_PROMPT", "0").env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0").env("GIT_PAGER", "cat").env("LC_MESSAGES", "C").env_remove("LANGUAGE")
         .env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)] { use std::os::unix::process::CommandExt as _; cmd.process_group(0); }
     let mut child = cmd.spawn().context("Could not start git. Install Git and try again")?;
@@ -89,7 +89,13 @@ fn run(root: &Path, args: &[OsString], timeout: Duration, allow_diff: bool) -> R
 }
 fn command(root: &Path, args: &[&str]) -> Result<Vec<u8>> { run(root, &args.iter().map(OsString::from).collect::<Vec<_>>(), Duration::from_secs(15), false) }
 fn text(bytes: Vec<u8>) -> Result<String> { String::from_utf8(bytes).context("This repository contains a file name that is not UTF-8") }
+/// Diff text for display: a file in Latin-1 or Windows-1254 still shows (its odd bytes as �) instead of vanishing.
+fn lossy(bytes: Vec<u8>) -> String { String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()) }
 fn git(root: &Path, args: &[&str]) -> Result<String> { text(command(root, args)?) }
+/// For what changes the repository (switch, merge, push, removing a worktree): a checkout of a big tree or a push
+/// over a slow line takes minutes, and stopping it half-way leaves a half-switched tree behind.
+const LONG: Duration = Duration::from_secs(600);
+fn git_long(root: &Path, args: &[&str]) -> Result<String> { text(run(root, &args.iter().map(OsString::from).collect::<Vec<_>>(), LONG, false)?) }
 fn has_head(root: &Path) -> bool { command(root, &["rev-parse", "--verify", "HEAD"]).is_ok() }
 fn prefix(root: &Path) -> Result<String> { Ok(git(root, &["rev-parse", "--show-prefix"])?.trim_end_matches('\n').to_string()) }
 fn valid_commit(hash: &str) -> Result<()> {
@@ -160,7 +166,7 @@ pub fn read_file_diff(root: &Path, scope: u8, base: Option<&str>, path: &str, un
     }
     let args = file_diff_args(root, scope, base, path, true)?;
     let raw = run(root, &args, Duration::from_secs(30), true).ok()?;
-    let raw = String::from_utf8(raw).ok()?;
+    let raw = lossy(raw);
     parse_diff(&raw).into_iter().next().or_else(|| Some(FileDiff { path: path.into(), status: 'M', lines: vec![], added: 0, removed: 0, binary: false, deferred: false }))
 }
 
@@ -235,7 +241,7 @@ pub fn commit_diff_selected(root: &Path, hash: &str, selected: &[String]) -> Vec
     files.sort_by(|a, b| a.path.cmp(&b.path));
     if files.len() <= 256 {
         let args: Vec<OsString> = ["-c", "core.quotePath=false", "show", "--format=", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "-U3", "--no-renames", "--relative", "--diff-merges=first-parent", hash, "--"].into_iter().map(Into::into).collect();
-        if let Some(raw) = run(root, &args, Duration::from_secs(30), false).ok().and_then(|b| String::from_utf8(b).ok()) {
+        if let Some(raw) = run(root, &args, Duration::from_secs(30), false).ok().map(lossy) {
             let mut parsed = parse_diff(&raw);
             parsed.sort_by(|a, b| a.path.cmp(&b.path));
             // Files whose diff is empty (mode-only changes) still show, with no lines.
@@ -264,7 +270,7 @@ pub fn read_commit_file_diff(root: &Path, hash: &str, path: &str) -> Option<File
     if relative.as_os_str().is_empty() || relative.components().any(|c| !matches!(c, Component::Normal(_))) { return None; }
     let mut args: Vec<OsString> = ["-c", "core.quotePath=false", "show", "--format=", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "-U3", "--no-renames", "--relative", "--diff-merges=first-parent", hash].into_iter().map(Into::into).collect();
     args.extend([OsString::from("--"), OsString::from(path)]);
-    let raw = String::from_utf8(run(root, &args, Duration::from_secs(30), false).ok()?).ok()?;
+    let raw = lossy(run(root, &args, Duration::from_secs(30), false).ok()?);
     parse_diff(&raw).into_iter().next().or_else(|| Some(FileDiff { path: path.into(), status: 'M', lines: vec![], added: 0, removed: 0, binary: false, deferred: false }))
 }
 
@@ -276,7 +282,7 @@ fn changes_diff_eager(root: &Path, scope: u8, base: Option<&str>) -> Vec<FileDif
     if scope == 3 {
         let Some(range) = committed_range(root, base.unwrap_or("main")) else { return vec![] };
         args.push(range.into());
-        let raw = run(root, &args, Duration::from_secs(30), true).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+        let raw = run(root, &args, Duration::from_secs(30), true).ok().map(lossy).unwrap_or_default();
         let mut files = parse_diff(&raw);
         files.sort_by(|a, b| a.path.cmp(&b.path));
         return files;
@@ -287,7 +293,7 @@ fn changes_diff_eager(root: &Path, scope: u8, base: Option<&str>) -> Vec<FileDif
         0 => args.push("--cached".into()),
         _ => {}
     }
-    let raw = run(root, &args, Duration::from_secs(30), true).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    let raw = run(root, &args, Duration::from_secs(30), true).ok().map(lossy).unwrap_or_default();
     let mut files = parse_diff(&raw);
     if scope != 1 {
         let out = run(root, &["ls-files".into(), "--others".into(), "--exclude-standard".into(), "-z".into()], Duration::from_secs(15), false).unwrap_or_default();
@@ -312,6 +318,9 @@ pub fn parse_diff(raw: &str) -> Vec<FileDiff> {
     let (mut old, mut new) = (0u32, 0u32);
     let mut kept = 0usize;
     let mut skipped = 0usize;
+    // Inside a hunk every line is content: a removed "-- note" reads "--- note" and an added "++ x" reads "+++ x",
+    // which are not file headers there.
+    let mut in_hunk = false;
     let flush = |f: &mut FileDiff, skipped: &mut usize| { if *skipped > 0 { f.lines.push(DiffLine::More(*skipped)); *skipped = 0; } };
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -320,6 +329,7 @@ pub fn parse_diff(raw: &str) -> Vec<FileDiff> {
             let guess = rest.rsplit_once(" b/").map(|(_, b)| b.to_string()).unwrap_or_default();
             files.push(FileDiff { path: guess, status: 'M', lines: vec![], added: 0, removed: 0, binary: false, deferred: false });
             kept = 0;
+            in_hunk = false;
             continue;
         }
         let Some(f) = files.last_mut() else { continue };
@@ -327,9 +337,10 @@ pub fn parse_diff(raw: &str) -> Vec<FileDiff> {
         else if line.starts_with("deleted file mode") { f.status = 'D'; }
         else if let Some(to) = line.strip_prefix("rename to ") { f.path = to.to_string(); f.status = 'R'; }
         else if line.starts_with("Binary files ") { f.binary = true; }
-        else if let Some(p) = line.strip_prefix("+++ ") { if let Some(p) = p.strip_prefix("b/") { f.path = p.to_string(); } }
-        else if let Some(p) = line.strip_prefix("--- ") { if let Some(p) = p.strip_prefix("a/") { if f.status == 'D' { f.path = p.to_string(); } } }
+        else if let Some(p) = line.strip_prefix("+++ ").filter(|_| !in_hunk) { if let Some(p) = p.strip_prefix("b/") { f.path = p.to_string(); } }
+        else if let Some(p) = line.strip_prefix("--- ").filter(|_| !in_hunk) { if let Some(p) = p.strip_prefix("a/") { if f.status == 'D' { f.path = p.to_string(); } } }
         else if line.starts_with("@@") {
+            in_hunk = true;
             // @@ -old,count +new,count @@ context
             let nums: Vec<u32> = line.split_whitespace().skip(1).take(2).map(|t| t[1..].split(',').next().and_then(|n| n.parse().ok()).unwrap_or(0)).collect();
             old = nums.first().copied().unwrap_or(0); new = nums.get(1).copied().unwrap_or(0);
@@ -552,7 +563,8 @@ pub fn create_worktree(root: &Path, home: &Path) -> Result<PathBuf> {
     let main = worktrees(root).into_iter().next().map(|w| w.path).unwrap_or_else(|| root.to_path_buf());
     let exists = |r: &str| command(&main, &["rev-parse", "--verify", "--quiet", r]).is_ok();
     let default = default_branch(&main);
-    let _ = fetch_quietly(&main);
+    // A new worktree shouldn't wait on a bad connection: after ten seconds it starts from the remote copy it has.
+    let _ = fetch_within(&main, 10);
     let base = if exists(&format!("refs/remotes/origin/{default}")) { format!("origin/{default}") } else if exists(&format!("refs/heads/{default}")) { default } else { "HEAD".into() };
     std::fs::create_dir_all(home).with_context(|| format!("Couldn't create {}", home.display()))?;
     let (name, path) = loop {
@@ -560,7 +572,7 @@ pub fn create_worktree(root: &Path, home: &Path) -> Result<PathBuf> {
         let path = home.join(&name);
         if !path.exists() && !exists(&format!("refs/heads/{name}")) { break (name, path); }
     };
-    git(&main, &["worktree", "add", "--no-track", "-b", &name, &path.to_string_lossy(), &base])?;
+    git_long(&main, &["worktree", "add", "--no-track", "-b", &name, &path.to_string_lossy(), &base])?;
     copy_included(&main, &path);
     Ok(path)
 }
@@ -583,8 +595,8 @@ pub fn create_worktree_from(root: &Path, home: &Path, branch: &str) -> Result<Pa
     let mut n = 2;
     while path.exists() { path = home.join(format!("{slug}-{n}")); n += 1; }
     let path_s = path.to_string_lossy().to_string();
-    if local { git(&main, &["worktree", "add", &path_s, branch])?; }
-    else { git(&main, &["worktree", "add", "--track", "-b", branch, &path_s, &format!("origin/{branch}")])?; }
+    if local { git_long(&main, &["worktree", "add", &path_s, branch])?; }
+    else { git_long(&main, &["worktree", "add", "--track", "-b", branch, &path_s, &format!("origin/{branch}")])?; }
     copy_included(&main, &path);
     Ok(path)
 }
@@ -710,7 +722,9 @@ pub struct WorktreeRisk { pub uncommitted: usize, pub unpushed: usize }
 pub fn worktree_risk(path: &Path) -> WorktreeRisk {
     let uncommitted = git(path, &["status", "--porcelain", "-z", "--untracked-files=normal"]).map(|s| s.split_terminator('\0').filter(|r| r.len() > 3 && r.as_bytes()[2] == b' ').count()).unwrap_or(0);
     let mut args = vec!["rev-list".to_string(), "--count".into(), "HEAD".into(), "--not".into()];
-    if let Some(b) = branch(path) { args.push(format!("--exclude=refs/heads/{b}")); }
+    // With `--branches` the pattern is matched without the `refs/heads/` prefix; with it, the branch itself was never
+    // left out, HEAD was always "on a branch", and the count was always 0.
+    if let Some(b) = branch(path) { args.push(format!("--exclude={b}")); }
     args.extend(["--branches".into(), "--remotes".into()]);
     let unpushed = git(path, &args.iter().map(String::as_str).collect::<Vec<_>>()).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0);
     WorktreeRisk { uncommitted, unpushed }
@@ -730,7 +744,7 @@ pub fn delete_worktree(root: &Path, path: &Path, delete_branch: bool) -> Result<
     run_scripts(&scripts.pre_cleanup, path, &env).context("Pre-cleanup failed, so the worktree was kept")?;
     let mut notes = vec![];
     if let Err(e) = run_scripts(&scripts.teardown, path, &env) { notes.push(format!("Teardown failed: {e}")); }
-    git(&main, &["worktree", "remove", "--force", &wt.path.to_string_lossy()])?;
+    git_long(&main, &["worktree", "remove", "--force", &wt.path.to_string_lossy()])?;
     if delete_branch {
         if let Some(b) = &wt.branch { if let Err(e) = git(&main, &["branch", "-D", b]) { notes.push(format!("The branch stayed: {e}")); } }
     }
@@ -751,8 +765,8 @@ pub fn default_branch(root: &Path) -> String {
 pub fn switch_branch(root: &Path, name: &str) -> Result<String> {
     if name.starts_with('-') { anyhow::bail!("Invalid branch name"); }
     let local = command(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")]).is_ok();
-    if local { git(root, &["switch", name])?; return Ok(format!("Switched to {name}")); }
-    git(root, &["switch", "--track", name])?;
+    if local { git_long(root, &["switch", name])?; return Ok(format!("Switched to {name}")); }
+    git_long(root, &["switch", "--track", name])?;
     Ok(format!("Switched to {}", name.split_once('/').map(|(_, b)| b).unwrap_or(name)))
 }
 
@@ -861,9 +875,12 @@ pub fn log_all(root: &Path, limit: usize) -> Result<Vec<Commit>> { log_range(roo
 pub fn incoming(root: &Path, limit: usize) -> Vec<Commit> { log_range(root, &["HEAD..@{u}"], limit).unwrap_or_default() }
 /// Fetches the upstream quietly, for the History list: never asks for a password (a remote that needs one is
 /// skipped) and gives up after 30 seconds.
-pub fn fetch_quietly(root: &Path) -> bool {
+pub fn fetch_quietly(root: &Path) -> bool { fetch_within(root, 30) }
+
+/// `fetch_quietly` with its own patience (seconds).
+fn fetch_within(root: &Path, seconds: u64) -> bool {
     let args: Vec<OsString> = ["fetch", "--quiet", "--no-recurse-submodules"].into_iter().map(Into::into).collect();
-    run(root, &args, Duration::from_secs(30), false).is_ok()
+    run(root, &args, Duration::from_secs(seconds), false).is_ok()
 }
 static UTC_OFFSET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 static UTC_OFFSET_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -1104,7 +1121,8 @@ pub fn commit_staged(root: &Path, message: &str) -> Result<String> {
     if state.conflicts > 0 { bail!("Resolve merge conflicts before committing"); }
     if state.staged == 0 { bail!("Stage the files you want to commit first"); }
     let args = ["commit", "-m", message].into_iter().map(Into::into).collect::<Vec<_>>();
-    text(run(root, &args, Duration::from_secs(60), false)?)
+    // Hooks (lint, tests) run inside the commit and may take a while.
+    text(run(root, &args, LONG, false)?)
 }
 /// Removes the credit lines AI coding agents add to commit messages ("Co-Authored-By: Claude …",
 /// "🤖 Generated with Claude Code", Codex, Gemini, Copilot, Cursor…), and the blank lines they leave.
@@ -1126,7 +1144,7 @@ pub fn commit_and_push(root: &Path, to_stage: &[PathBuf], message: &str, push: b
     if !to_stage.is_empty() { stage(root, to_stage)?; }
     commit_staged(root, message)?;
     if push {
-        remote_action(root, RemoteAction::Push)?;
+        remote_action(root, RemoteAction::Push).map_err(|e| anyhow::anyhow!("Committed, but the push failed: {e:#}"))?;
         Ok("Committed and pushed".into())
     } else {
         Ok("Commit created".into())
@@ -1135,7 +1153,10 @@ pub fn commit_and_push(root: &Path, to_stage: &[PathBuf], message: &str, push: b
 /// Pushes the branch (setting its upstream the first time), without committing anything.
 pub fn push_only(root: &Path) -> Result<String> {
     let upstream = command(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok();
-    if upstream { git(root, &["push", "--quiet"])?; } else { git(root, &["push", "--quiet", "--set-upstream", "origin", "HEAD"])?; }
+    if upstream { git_long(root, &["push", "--quiet"])?; } else {
+        let remote = default_remote(root).context("Configure a Git remote before pushing")?;
+        git_long(root, &["push", "--quiet", "--set-upstream", &remote, "HEAD"])?;
+    }
     Ok("Pushed".into())
 }
 
@@ -1168,7 +1189,7 @@ fn web_url_of(url: &str) -> Option<String> {
 pub fn update_branch(root: &Path, base: &str) -> Result<String> {
     let _ = run(root, &["fetch", "--quiet", "origin", base].map(OsString::from), Duration::from_secs(60), false);
     let from = if command(root, &["rev-parse", "--verify", "--quiet", &format!("origin/{base}")]).is_ok() { format!("origin/{base}") } else { base.to_string() };
-    match git(root, &["merge", "--no-edit", &from]) {
+    match git_long(root, &["merge", "--no-edit", &from]) {
         Ok(out) if out.contains("Already up to date") => Ok(format!("Already up to date with {base}")),
         Ok(_) => Ok(format!("Brought in {base}'s changes")),
         Err(_) if status(root).map(|s| s.conflicts > 0).unwrap_or(false) => Ok(format!("{base} merged with conflicts: resolve them, then commit")),
@@ -1179,8 +1200,8 @@ pub fn update_branch(root: &Path, base: &str) -> Result<String> {
 /// After a branch's pull request is merged: back to `base` (updated) and the branch deleted locally.
 pub fn delete_merged_branch(root: &Path, branch: &str, base: &str) -> Result<String> {
     if branch == base || branch.starts_with('-') { anyhow::bail!("Nothing to delete"); }
-    git(root, &["switch", base])?;
-    let _ = git(root, &["pull", "--ff-only", "--quiet"]);
+    git_long(root, &["switch", base])?;
+    let _ = git_long(root, &["pull", "--ff-only", "--quiet"]);
     git(root, &["branch", "-D", branch])?;
     Ok(format!("Deleted {branch}; on {base} now"))
 }
@@ -1190,7 +1211,7 @@ pub fn delete_merged_branch(root: &Path, branch: &str, base: &str) -> Result<Str
 pub fn revert_commit(root: &Path, hash: &str) -> Result<String> {
     valid_commit(hash)?;
     let parents = git(root, &["rev-list", "--parents", "-n", "1", hash])?.split_whitespace().count().saturating_sub(1);
-    let result = if parents > 1 { git(root, &["revert", "--no-edit", "-m", "1", hash]) } else { git(root, &["revert", "--no-edit", hash]) };
+    let result = if parents > 1 { git_long(root, &["revert", "--no-edit", "-m", "1", hash]) } else { git_long(root, &["revert", "--no-edit", hash]) };
     if let Err(e) = result {
         let _ = git(root, &["revert", "--abort"]);
         anyhow::bail!("It doesn't revert cleanly (later changes touch the same lines), so nothing was changed. {e:#}");
@@ -1201,7 +1222,7 @@ pub fn revert_commit(root: &Path, hash: &str) -> Result<String> {
 /// A new branch at `hash`, switched to.
 pub fn branch_at(root: &Path, name: &str, hash: &str) -> Result<String> {
     if name.starts_with('-') || name.trim().is_empty() { anyhow::bail!("Invalid branch name"); }
-    git(root, &["switch", "-c", name.trim(), hash])?;
+    git_long(root, &["switch", "-c", name.trim(), hash])?;
     Ok(format!("Switched to new branch {}", name.trim()))
 }
 
@@ -1285,7 +1306,7 @@ pub fn remote_action(root: &Path, action: RemoteAction) -> Result<String> {
             return remote_action(root, RemoteAction::Push);
         }
     };
-    text(run(root, &args.iter().map(OsString::from).collect::<Vec<_>>(), Duration::from_secs(60), false)?)
+    text(run(root, &args.iter().map(OsString::from).collect::<Vec<_>>(), LONG, false)?)
 }
 
 pub fn file_diff(root: &Path, path: &Path) -> Result<String> {
@@ -1546,6 +1567,12 @@ mod tests {
         assert_eq!(branch(&path).as_deref(), Some("feat/upload-stall"));
         std::fs::write(path.join("b.txt"), "y\n").unwrap();
         assert_eq!(worktree_risk(&path).uncommitted, 1);
+        assert_eq!(worktree_risk(&path).unpushed, 0);
+        // A commit only this branch has is what deleting it would lose.
+        git(&path, &["add", "b.txt"]).unwrap();
+        git(&path, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=.disabled-test-hooks", "commit", "-q", "-m", "only here"]).unwrap();
+        assert_eq!(worktree_risk(&path), WorktreeRisk { uncommitted: 0, unpushed: 1 });
+        std::fs::write(path.join("c.txt"), "z\n").unwrap();
         assert!(delete_worktree(&repo.0, &repo.0, true).is_err());
         assert_eq!(delete_worktree(&repo.0, &path, true).unwrap(), None);
         assert_eq!(worktrees(&repo.0).len(), 1);
@@ -1741,5 +1768,22 @@ mod tests {
         assert!(st.clean());
         assert_eq!(st.upstream.as_deref(), Some("origin/feat/ship"));
         assert_eq!(st.ahead, 0);
+    }
+    #[test]
+    fn parse_diff_keeps_lines_that_look_like_file_headers() {
+        // A removed SQL/Lua comment ("-- note") is "--- note" in a diff, an added "++ x" is "+++ x": inside a hunk
+        // they are content, never a file header.
+        let raw = "diff --git a/m.sql b/m.sql\nindex 1..2 100644\n--- a/m.sql\n+++ b/m.sql\n@@ -1,2 +1,2 @@\n--- removed note\n keep\n+++ b/added\n";
+        let files = parse_diff(raw);
+        assert_eq!(files.len(), 1);
+        let f = &files[0];
+        assert_eq!(f.path, "m.sql");
+        assert_eq!((f.added, f.removed), (1, 1));
+        assert_eq!(f.lines, vec![
+            DiffLine::Hunk("@@ -1,2 +1,2 @@".into()),
+            DiffLine::Del(1, "-- removed note".into()),
+            DiffLine::Context(2, 1, "keep".into()),
+            DiffLine::Add(2, "++ b/added".into()),
+        ]);
     }
 }

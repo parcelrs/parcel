@@ -79,7 +79,8 @@ impl Workspace {
     }
 
     pub(super) fn run_git(&mut self, root: PathBuf, operation: impl FnOnce(&Path) -> anyhow::Result<String> + Send + 'static, cx: &mut Context<Self>) {
-        if self.git_busy { return; }
+        // Not silently ignored: a click during a push or a commit would otherwise do nothing and say nothing.
+        if self.git_busy { toast("Git is still busy with the last action; try again in a moment", cx); return; }
         self.git_busy = true;
         cx.spawn(async move |this, cx| {
             let r = root.clone();
@@ -101,6 +102,12 @@ impl Workspace {
         cx.notify();
     }
 
+    /// True, with a word to the user, while another git job runs. A dialog's button asks this before it closes the
+    /// panel, so what was typed (a message the agent wrote, a pull request's text) isn't lost to a "busy".
+    pub(super) fn git_busy_now(weak: &WeakEntity<Workspace>, cx: &mut App) -> bool {
+        weak.update(cx, |ws, cx| { if ws.git_busy { toast("Git is still busy with the last action; try again in a moment", cx); } ws.git_busy }).unwrap_or(false)
+    }
+
     pub(super) fn git_stage_files(&mut self, root: PathBuf, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() { return; }
         let n = paths.len();
@@ -114,7 +121,8 @@ impl Workspace {
     }
 
     pub(super) fn git_discard_files(&mut self, root: PathBuf, paths: Vec<PathBuf>, label: String, window: &mut Window, cx: &mut Context<Self>) {
-        if paths.is_empty() || self.git_busy { return; }
+        if paths.is_empty() { return; }
+        if self.git_busy { toast("Git is still busy with the last action; try again in a moment", cx); return; }
         let n = paths.len();
         dialogs::confirm_here(
             self,
@@ -131,7 +139,7 @@ impl Workspace {
     }
 
     pub(super) fn git_commit_dialog(&mut self, root: PathBuf, default_push: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.git_busy { return; }
+        if self.git_busy { toast("Git is still busy with the last action; try again in a moment", cx); return; }
         let Some(state) = self.git_status.clone() else { return };
         let has_remote = state.has_remote;
         let push_default = default_push && has_remote;
@@ -154,9 +162,10 @@ impl Workspace {
             let (root, to_stage) = (root.clone(), to_stage.clone());
             move |ws, input, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) { cx.notify(); }
-                if matches!(ev, InputEvent::PressEnter { secondary: true, .. }) && !ws.git_busy {
+                if matches!(ev, InputEvent::PressEnter { secondary: true, .. }) {
                     let message = input.read(cx).value().to_string();
                     if message.trim().is_empty() { return; }
+                    if ws.git_busy { toast("Git is still busy with the last action; try again in a moment", cx); return; }
                     dialogs::close_panel(window, cx);
                     let stage_paths = to_stage.clone();
                     let op = ws.commit_op(stage_paths, &message, push_default); ws.run_git(root.clone(), op, cx);
@@ -195,14 +204,14 @@ impl Workspace {
                     .child(div().flex_1())
                     .when(has_remote && push_default, |d| d.child(metrics::button("git-commit-local").ghost().label("Commit only").disabled(empty).on_click(move |_, window, cx| {
                         let message = input3.read(cx).value().to_string();
-                        if message.trim().is_empty() { return; }
+                        if message.trim().is_empty() || Workspace::git_busy_now(&weak3, cx) { return; }
                         dialogs::close_panel(window, cx);
                         let stage_paths = stage3.clone();
                         let _ = weak3.update(cx, |ws, cx| { let op = ws.commit_op(stage_paths, &message, false); ws.run_git(root3.clone(), op, cx) });
                     })))
                     .child(metrics::button("git-commit-save").primary().label(if push_default { "Commit and push" } else { "Commit" }).disabled(empty).on_click(move |_, window, cx| {
                         let message = input2.read(cx).value().to_string();
-                        if message.trim().is_empty() { return; }
+                        if message.trim().is_empty() || Workspace::git_busy_now(&weak2, cx) { return; }
                         dialogs::close_panel(window, cx);
                         let stage_paths = stage2.clone();
                         let _ = weak2.update(cx, |ws, cx| { let op = ws.commit_op(stage_paths, &message, push_default); ws.run_git(root2.clone(), op, cx) });
@@ -237,7 +246,7 @@ impl Workspace {
             let create = |draft: bool| { let (weak, root, base, title, body) = (weak.clone(), root.clone(), base.clone(), title.clone(), body.clone());
                 move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
                     let (t, b) = (title.read(cx).value().trim().to_string(), body.read(cx).value().to_string());
-                    if t.is_empty() { return; }
+                    if t.is_empty() || Workspace::git_busy_now(&weak, cx) { return; }
                     dialogs::close_panel(w, cx);
                     let _ = weak.update(cx, |ws, cx| ws.create_pr(root.clone(), base.clone(), t, b, draft, cx));
                 } };

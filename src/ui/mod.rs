@@ -668,6 +668,9 @@ pub struct Workspace {
     pub(crate) inline_confirm: Option<InlineConfirm>,
     /// Worktree work under way: project keys while one is created, worktree folders while one is deleted.
     pub(crate) worktree_busy: HashSet<String>,
+    /// Worktrees being named from their first task: (a try is running, tries so far). Not saved: a worktree is
+    /// only marked named once a name was found.
+    naming: HashMap<String, (bool, u8)>,
     /// What a worktree being made is at, by project key ("Creating branch from main"), shown under the project.
     pub(crate) worktree_step: HashMap<String, String>,
     /// The worktree row whose menu is open (right-click): project key, folder, and where it was opened.
@@ -900,6 +903,7 @@ impl Workspace {
             reorder_drag: None,
             inline_confirm: None,
             worktree_busy: HashSet::new(),
+            naming: HashMap::new(),
             worktree_step: HashMap::new(),
             worktree_menu: None,
             ship_checking: false,
@@ -2344,6 +2348,38 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The tabs that live in a worktree's folder (a terminal started there, a file, diff, changes or home page of
+    /// it): what is left without a home once the folder is deleted.
+    fn tabs_under(&self, dirs: &[PathBuf], cx: &App) -> Vec<u64> {
+        self.tabs.iter().filter(|t| self.tab_root(t, cx).is_some_and(|r| under_any(&r, dirs))).map(|t| t.id).collect()
+    }
+
+    /// What deleting a worktree would end among its open tabs: how many there are, how many agents are at work in
+    /// them and how many files have edits not yet saved. Said in the question before it is asked.
+    fn worktree_tab_summary(&self, dirs: &[PathBuf], cx: &App) -> (usize, usize, usize) {
+        let ids = self.tabs_under(dirs, cx);
+        let (mut working, mut unsaved) = (0, 0);
+        for t in self.tabs.iter().filter(|t| ids.contains(&t.id)) {
+            match &t.kind {
+                TabKind::Terminal { view, agent, .. } if agent.is_some() && view.read(cx).busy => working += 1,
+                TabKind::File(f) if f.save.dirty() => unsaved += 1,
+                _ => {}
+            }
+        }
+        (ids.len(), working, unsaved)
+    }
+
+    /// Closes the tabs of a worktree that was just deleted. They would otherwise fall into the main folder's row,
+    /// mixed with its own tabs, with their terminals in a folder that no longer exists. No questions asked here (the
+    /// deletion's own said what closes, and saving into the deleted folder would only recreate it), and they are not
+    /// offered back by "Reopen closed tab": there is no folder to reopen them in.
+    fn close_tabs_under(&mut self, dirs: &[PathBuf], cx: &mut Context<Self>) {
+        for id in self.tabs_under(dirs, cx) { self.close_tab(id, cx); }
+        self.closed_tabs.retain(|(_, t)| !t.cwd.iter().chain(t.path.iter()).any(|p| under_any(p, dirs)));
+        let tabs: HashSet<u64> = self.tabs.iter().map(|t| t.id).collect();
+        self.last_tab.retain(|_, id| tabs.contains(id));
+    }
+
     fn close_tab(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
             if let Some(saved) = self.saved_tab(&self.tabs[pos], cx) {
@@ -3137,6 +3173,20 @@ impl Workspace {
     /// run in a terminal. Nothing is asked first. The project row's button spins meanwhile.
     pub(crate) fn new_worktree(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) { self.new_worktree_from(key, None, window, cx); }
 
+    /// Adds a worktree just made to its project as listed now and as last read, so it can be chosen at once.
+    /// (A project with a single folder lists no worktrees; its main folder joins the list with the new one.)
+    fn note_worktree(&mut self, key: &str, path: &Path, branch: Option<String>) {
+        let Some(main_dir) = key.strip_prefix("dir:").map(PathBuf::from) else { return };
+        let add = |p: &mut Project| {
+            if p.worktrees.iter().any(|w| w.path == path) { return; }
+            if p.worktrees.is_empty() { p.worktrees.push(git::Worktree { path: main_dir.clone(), branch: if p.root == main_dir { p.branch.clone() } else { None }, main: true }); }
+            p.worktrees.push(git::Worktree { path: path.to_path_buf(), branch: branch.clone(), main: false });
+        };
+        if let Some(p) = self.projects.iter_mut().find(|p| p.key == key) { add(p); }
+        if let Some((_, p)) = self.project_cache.get_mut(key) { add(p); }
+        self.rebuild_known();
+    }
+
     /// "New worktree from…": asks for an existing branch, or a pull request as #123, and makes a worktree on it.
     pub(crate) fn new_worktree_from_prompt(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         self.project_menu = None;
@@ -3153,6 +3203,17 @@ impl Workspace {
     pub(crate) fn new_worktree_from(&mut self, key: String, from: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.projects.iter().find(|p| p.key == key) else { return };
         if !project.can_worktree || self.worktree_busy.contains(&key) { return; }
+        // A branch that already has a folder is opened there (Git allows a branch in one worktree only).
+        if let Some(f) = from.as_deref().filter(|f| !f.starts_with('#')) {
+            let short = f.trim().trim_start_matches("origin/");
+            if let Some(w) = project.worktrees.iter().find(|w| w.branch.as_deref() == Some(short)) {
+                let path = w.path.clone();
+                self.project_menu = None;
+                crate::ui::toast(format!("{short} is already open in its own folder"), cx);
+                self.choose_worktree(key, path, cx);
+                return;
+            }
+        }
         let (root, name) = (project.root.clone(), project.name.clone());
         self.branch_menu = None;
         self.project_menu = None;
@@ -3165,26 +3226,36 @@ impl Workspace {
         self.worktree_step.insert(key.clone(), step);
         cx.notify();
         let handle = window.window_handle();
+        // A branch that already exists (or a pull request's) keeps its name: it is the user's or a colleague's, and may
+        // be pushed already. Only a branch made up here, from the default branch, is named from its first task.
+        let existing_branch = from.is_some();
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move {
                 let home = git::worktree_home(&name);
-                match from {
+                let path = match from {
                     Some(f) if f.starts_with('#') => {
                         let n: u64 = f.trim_start_matches('#').trim().parse().map_err(|_| anyhow::anyhow!("{f} isn't a pull request number"))?;
                         let branch = crate::github::pr_branch(&root, n).map_err(|e| anyhow::anyhow!(e))?;
-                        git::create_worktree_from(&root, &home, &branch)
+                        git::create_worktree_from(&root, &home, &branch)?
                     }
-                    Some(f) => git::create_worktree_from(&root, &home, &f),
-                    None => git::create_worktree(&root, &home),
-                }
+                    Some(f) => git::create_worktree_from(&root, &home, &f)?,
+                    None => git::create_worktree(&root, &home)?,
+                };
+                let branch = git::branch(&path);
+                anyhow::Ok((path, branch))
             }).await;
             upd(&this, handle, cx, move |ws, window, cx| {
                 ws.worktree_busy.remove(&key);
                 ws.worktree_step.remove(&key);
                 match result {
-                    Ok(path) => {
+                    Ok((path, branch)) => {
+                        if existing_branch { ws.state.named_worktrees.insert(path.display().to_string()); ws.save_state(); }
                         let label = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         crate::ui::toast(format!("Worktree {label} ready"), cx);
+                        // The sidebar's list doesn't have it until the next full read; without it the project stays
+                        // on the main folder for a moment (its tabs and page not switched), and the session in front
+                        // then pulled the project back there.
+                        ws.note_worktree(&key, &path, branch);
                         ws.choose_worktree(key.clone(), path.clone(), cx);
                         // The repository's setup scripts run in a terminal of their own.
                         let main = ws.projects.iter().find(|p| p.key == key).and_then(|p| p.worktrees.iter().find(|w| w.main).map(|w| w.path.clone())).unwrap_or_else(|| path.clone());
@@ -3211,9 +3282,14 @@ impl Workspace {
         let Some(wt) = self.projects.iter().flat_map(|p| p.worktrees.iter()).filter(|w| !w.main && cwd.starts_with(&w.path)).max_by_key(|w| w.path.as_os_str().len()).cloned() else { return };
         let folder = wt.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if wt.branch.as_deref() != Some(folder.as_str()) { return; }
-        if !self.state.named_worktrees.insert(wt.path.display().to_string()) { return; }
-        self.save_state();
-        self.worktree_step.insert(wt.path.display().to_string(), "Naming it from your task".into());
+        let id = wt.path.display().to_string();
+        if self.state.named_worktrees.contains(&id) { return; }
+        // One try at a time. A try that fails (the agent was slow, offline, over its limit) used to end the naming for
+        // good, the pass from the first commits included; now it is tried again, up to three times in all.
+        let (busy, tries) = self.naming.get(&id).copied().unwrap_or((false, 0));
+        if busy || tries >= 3 { return; }
+        self.naming.insert(id.clone(), (true, tries + 1));
+        self.worktree_step.insert(id.clone(), "Naming it from your task".into());
         cx.notify();
         let path = wt.path.clone();
         cx.spawn(async move |this, cx| {
@@ -3226,7 +3302,10 @@ impl Workspace {
                 if let Ok((_, _, p)) = &result { ws.worktree_step.remove(&p.display().to_string()); } else { ws.worktree_step.retain(|_, v| v.as_str() != "Naming it from your task"); }
                 match result {
                     Ok((names, _branch, path)) => {
-                        ws.state.worktree_labels.insert(path.display().to_string(), names.label.clone());
+                        let id = path.display().to_string();
+                        ws.naming.remove(&id);
+                        ws.state.named_worktrees.insert(id.clone());
+                        ws.state.worktree_labels.insert(id, names.label.clone());
                         ws.save_state();
                         for t in ws.tabs.iter_mut() {
                             if let TabKind::Terminal { view, title, .. } = &mut t.kind { if view.read(cx).id == terminal_id { *title = names.title.clone(); } }
@@ -3234,7 +3313,10 @@ impl Workspace {
                         ws.rebuild(cx);
                         if ws.current().is_some_and(|p| p.root == path) { ws.refresh_git(cx); }
                     }
-                    Err(e) => crate::ui::toast(format!("Couldn't name the worktree: {e}"), cx),
+                    Err(e) => {
+                        if let Some(t) = ws.naming.get_mut(&id) { t.0 = false; }
+                        crate::ui::toast(format!("Couldn't name the worktree: {e}"), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -3271,7 +3353,7 @@ impl Workspace {
 
     /// Deletes a worktree after asking: the question says what would be lost (uncommitted changes, commits no
     /// other branch has). The repository's cleanup scripts run, and the branch can go along ("Delete branch too",
-    /// on by default). Never the main one.
+    /// on by default, off while it holds commits nothing else has). Never the main one.
     pub(crate) fn delete_worktree(&mut self, key: String, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.projects.iter().find(|p| p.key == key) else { return };
         let Some(wt) = project.worktrees.iter().find(|w| w.path == path).cloned() else { return };
@@ -3285,10 +3367,21 @@ impl Workspace {
                 let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
                 let mut lost = vec![];
                 if risk.uncommitted > 0 { lost.push(plural(risk.uncommitted, "uncommitted change", "uncommitted changes")); }
-                if risk.unpushed > 0 { lost.push(plural(risk.unpushed, "commit no other branch has", "commits no other branch has"))}
-                let message = if lost.is_empty() { "Its folder is removed from disk.".to_string() }
+                // On a detached HEAD no branch keeps its commits.
+                if risk.unpushed > 0 && wt.branch.is_none() { lost.push(plural(risk.unpushed, "commit no branch has", "commits no branch has")); }
+                let dirs: Vec<PathBuf> = std::iter::once(wt.path.clone()).chain(std::fs::canonicalize(&wt.path).ok()).collect();
+                let (open_tabs, working, unsaved) = ws.worktree_tab_summary(&dirs, cx);
+                if working > 0 { lost.push(plural(working, "agent still at work there", "agents still at work there")); }
+                if unsaved > 0 { lost.push(plural(unsaved, "open file with unsaved edits", "open files with unsaved edits")); }
+                let mut message = if lost.is_empty() { "Its folder is removed from disk.".to_string() }
                     else { format!("Its folder is removed from disk, along with work that exists nowhere else: {}.", lost.join(" and ")) };
-                let branch_too = wt.branch.is_some().then(|| std::rc::Rc::new(std::cell::Cell::new(true)));
+                // Commits only its branch has are not lost with the folder: they stay on the branch, so the branch is kept
+                // unless asked for ("Delete branch too" is off then, on otherwise).
+                if risk.unpushed > 0 && wt.branch.is_some() {
+                    message.push_str(&format!(" Its {} stay on the branch unless you delete it too.", plural(risk.unpushed, "commit no other branch has", "commits no other branch has")));
+                }
+                if open_tabs > 0 { message.push_str(&format!(" Its {} close{}.", plural(open_tabs, "open tab", "open tabs"), if open_tabs == 1 { "s" } else { "" })); }
+                let branch_too = wt.branch.is_some().then(|| std::rc::Rc::new(std::cell::Cell::new(risk.unpushed == 0)));
                 let option = branch_too.clone().map(|c| ("Delete branch too", c));
                 let (key, path, root) = (key.clone(), path.clone(), root.clone());
                 dialogs::confirm_here_with(ws, "Delete this worktree?".into(), message, "Delete", option, move |ws, _, cx| {
@@ -3296,6 +3389,7 @@ impl Workspace {
                     ws.worktree_busy.insert(busy.clone());
                     cx.notify();
                     let (path, root, key) = (path.clone(), root.clone(), key.clone());
+                    let dirs = dirs.clone();
                     let delete_branch = branch_too.as_ref().is_some_and(|c| c.get());
                     cx.spawn(async move |this, cx| {
                         let p2 = path.clone();
@@ -3304,6 +3398,10 @@ impl Workspace {
                             ws.worktree_busy.remove(&busy);
                             match result {
                                 Ok(note) => {
+                                    // Its tabs go with it; the project moves to its main folder with that folder's own tabs.
+                                    ws.close_tabs_under(&dirs, cx);
+                                    ws.last_tab.remove(&format!("wt:{}", path.display()));
+                                    ws.naming.remove(&busy);
                                     if ws.state.worktree_choice.get(&key) == Some(&path) { ws.state.worktree_choice.remove(&key); }
                                     ws.state.worktree_labels.remove(&busy); ws.state.named_worktrees.remove(&busy);
                                     ws.save_state();
@@ -5131,6 +5229,9 @@ fn worktree_label(project: Option<&KnownProject>, cwd: &Path) -> String {
     }
 }
 
+/// Whether `p` is one of `dirs` or inside one (by whole path parts: "wt/abc-2" is not in "wt/abc").
+fn under_any(p: &Path, dirs: &[PathBuf]) -> bool { dirs.iter().any(|d| p.starts_with(d)) }
+
 /// A saved terminal's agent command, when it ran one (not a shell or an SSH session).
 fn saved_agent(t: &crate::store::SavedTab) -> Option<&str> {
     t.agent.as_deref().filter(|a| !a.trim().is_empty() && *a != "ssh" && t.kind == "terminal")
@@ -5681,11 +5782,21 @@ impl Workspace {
         if base {
             self.state.base_branch.insert(root.display().to_string(), name.split_once('/').map(|(_, b)| b.to_string()).unwrap_or(name));
             self.save_state();
+        } else if let Some((key, path)) = self.branch_elsewhere(&name) {
+            // Checked out in another worktree: Git would refuse here, so the project goes there instead.
+            self.choose_worktree(key, path, cx);
         } else {
             self.run_git(root, move |r| git::switch_branch(r, &name), cx);
         }
         self.refocus(window, cx);
         cx.notify();
+    }
+
+    /// The other worktree of the current project that has `branch` (a local name, or "origin/name") checked out.
+    pub(crate) fn branch_elsewhere(&self, branch: &str) -> Option<(String, PathBuf)> {
+        let p = self.current()?;
+        let short = branch.strip_prefix("origin/").unwrap_or(branch);
+        p.worktrees.iter().find(|w| w.path != p.root && w.branch.as_deref() == Some(short)).map(|w| (p.key.clone(), w.path.clone()))
     }
 
     /// Where the current branch merges into: the user's pick, else the repository's default branch.
@@ -5851,5 +5962,21 @@ mod rehome_tests {
         rehome_saved_terminal(&mut t, &folders);
         assert_eq!(t.cwd.as_deref(), Some(base.join("Unrelated").as_path()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod worktree_tabs_tests {
+    use super::under_any;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_tab_belongs_to_a_worktree_by_whole_path_parts() {
+        let dirs = [PathBuf::from("/h/.parcel/worktrees/app/brisk-harbor-3f2a")];
+        assert!(under_any(Path::new("/h/.parcel/worktrees/app/brisk-harbor-3f2a"), &dirs));
+        assert!(under_any(Path::new("/h/.parcel/worktrees/app/brisk-harbor-3f2a/src/main.rs"), &dirs));
+        // A sibling whose name starts the same, and the main folder, are not in it.
+        assert!(!under_any(Path::new("/h/.parcel/worktrees/app/brisk-harbor-3f2a-2/src"), &dirs));
+        assert!(!under_any(Path::new("/h/dev/app/src"), &dirs));
     }
 }
