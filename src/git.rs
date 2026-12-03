@@ -344,6 +344,26 @@ pub fn parse_diff(raw: &str) -> Vec<FileDiff> {
 }
 
 /// The current commit's full hash.
+/// A stamp of the work in a repository: HEAD, the diff against it and the untracked files (names, sizes,
+/// times). Two equal stamps mean nothing was changed, committed or added in between. None outside a repository.
+/// Read from the repository's top, whichever folder inside it `dir` is.
+pub fn work_stamp(dir: &Path) -> Option<u64> {
+    use std::hash::{Hash as _, Hasher as _};
+    let top = PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"]).ok()?.trim_end_matches(['\n', '\r']));
+    let root = top.as_path();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    head(root).hash(&mut h);
+    // Staged and unstaged apart, so a repository without a commit yet counts what was added too.
+    command(root, &["diff", "--cached", "--no-ext-diff", "--binary"]).ok()?.hash(&mut h);
+    command(root, &["diff", "--no-ext-diff", "--binary"]).ok()?.hash(&mut h);
+    let others = command(root, &["ls-files", "--others", "--exclude-standard", "-z"]).ok()?;
+    for p in others.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        p.hash(&mut h);
+        if let Ok(m) = std::fs::metadata(root.join(String::from_utf8_lossy(p).as_ref())) { m.len().hash(&mut h); m.modified().ok().hash(&mut h); }
+    }
+    Some(h.finish())
+}
+
 pub fn head(root: &Path) -> Option<String> { git(root, &["rev-parse", "HEAD"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) }
 
 /// Files changed between `commit` and HEAD, relative to the project folder, with their status letter.

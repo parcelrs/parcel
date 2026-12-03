@@ -3575,7 +3575,7 @@ impl Workspace {
         for (i, t) in session.tabs.iter().enumerate() {
             if let (Some(&reviewer), Some(&source)) = (made.get(&i), t.review_of.and_then(|of| made.get(&of))) {
                 let state = if t.review_sent { review::ReviewState::Sent } else { review::ReviewState::Ready };
-                self.reviews.push(review::Review { source, reviewer, state, pending: None, seen_busy: std::cell::Cell::new(true) });
+                self.reviews.push(review::Review::new(source, reviewer, state, false, self.state.settings.review_rounds, true));
             }
         }
         for t in &bottom {
@@ -3852,6 +3852,7 @@ impl Workspace {
             }
             // An agent finished a turn: a second opinion it gave is ready, one waiting for it goes in.
             if ev.event == "Stop" { self.review_turn_ended(&ev.terminal_id, window, cx); }
+            if matches!(ev.event.as_str(), "Interrupt" | "interrupt" | "StopCancelled" | "stop_cancelled" | "session_end") { self.review_cut_short(&ev.terminal_id, cx); }
             // An agent finished a turn in this project: work out the next step right away.
             if ev.event == "Stop" {
                 let cwd = ev.cwd.as_deref().map(PathBuf::from).unwrap_or_else(|| view.read(cx).cwd.clone());

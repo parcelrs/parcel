@@ -89,7 +89,8 @@ impl Workspace {
             let used = (a.tab.map(|t| self.tab_recency(t)).filter(|u| *u > 0).or_else(|| a.project.as_deref().map(|k| self.project_recency(k, cx))).unwrap_or(0) / 1000) as u64;
             // An agent's title animates (a spinner glyph in front); without it the state doesn't change every tick.
             let title = a.title.trim_start_matches(|c: char| !c.is_alphanumeric()).trim().to_string();
-            Some(AgentInfo { id, project, title: if title.is_empty() { a.title.clone() } else { title }, state: a.state, agent: a.agent.clone(), branch: a.branch.clone(), ask, used })
+            let review = a.tab.and_then(|t| self.review_for_phone(t, cx));
+            Some(AgentInfo { id, project, title: if title.is_empty() { a.title.clone() } else { title }, state: a.state, agent: a.agent.clone(), branch: a.branch.clone(), ask, used, review })
         }).collect();
         // Each project's icon, drawn for the phone once in the background and kept.
         let mut keys: Vec<(String, PathBuf, String)> = self.known.iter().map(|p| (p.key.clone(), p.root.clone(), p.name.clone())).collect();
@@ -220,7 +221,7 @@ impl Workspace {
             Down::Send { id, text, files } => {
                 let paths: Vec<PathBuf> = files.iter().filter_map(|f| f.save()).collect();
                 let ok = match self.companion_terminal(&id, cx) {
-                    Some(t) => t.update(cx, |t, cx| { if t.exited { false } else if paths.is_empty() { t.send_prompt(&text, cx); true } else { t.send_prompt_with(&paths, &text, cx); true } }),
+                    Some(t) => t.update(cx, |t, cx| { if !t.exited { t.person_took_over(); } if t.exited { false } else if paths.is_empty() { t.send_prompt(&text, cx); true } else { t.send_prompt_with(&paths, &text, cx); true } }),
                     None => false,
                 };
                 if let Some(tx) = &self.companion_tx { let _ = tx.unbounded_send(Up::Sent { id, text, ok }); }
@@ -229,6 +230,10 @@ impl Workspace {
                 let ok = ["enter", "escape", "up", "down", "left", "right", "tab", "shift-tab", "ctrl-c", "backspace"].contains(&key.as_str()) || key.chars().count() == 1;
                 if !ok { return; }
                 if let Some(t) = self.companion_terminal(&id, cx) { t.update(cx, |t, _| t.send_key(&key)); }
+            }
+            Down::Review { id, action } => {
+                let tab = self.tabs.iter().find(|t| matches!(&t.kind, TabKind::Terminal { view, .. } if view.read(cx).id == id)).map(|t| t.id);
+                if let Some(tab) = tab { self.review_from_phone(tab, &action, window, cx); self.companion_push(cx); }
             }
             Down::Account { tool, profile } => self.switch_account(tool, profile, cx),
             Down::Inspect { root } => self.companion_inspect(PathBuf::from(root), cx),

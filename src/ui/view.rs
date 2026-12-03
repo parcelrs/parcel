@@ -2537,7 +2537,7 @@ impl Workspace {
                 // fade into the card, so text running under it fades out instead of colliding. It takes its own
                 // clicks (the terminal under it doesn't start a selection) and lets scrolling through.
                 // A second opinion's controls sit before it, in the same corner (see `review`).
-                let review = if chat || loading { None } else { self.render_review_corner(tab_id, p, window, cx) };
+                let review = if loading { None } else { self.render_review_corner(tab_id, p, window, cx) };
                 let segmented = (!chat && agent.as_deref().is_some_and(super::chat_view::chat_supported)).then(|| {
                     let this = cx.entity().downgrade();
                     metrics::segmented("chat-switch", &["Terminal", "Chat"], chat as usize, self.ui_size() - 2., p, window, cx,
@@ -2554,7 +2554,7 @@ impl Workspace {
                     // its own cached view: the workspace redrawing (timers, other panels) doesn't rebuild it, and
                     // its way back to the terminal is in its composer's ⋯ menu.
                     div().flex_1().min_h_0().min_w_0().relative().flex().flex_col()
-                        .child(AnyView::from(chat).cached(StyleRefinement::default().flex_1().min_h_0().min_w_0().w_full())).into_any_element()
+                        .child(AnyView::from(chat).cached(StyleRefinement::default().flex_1().min_h_0().min_w_0().w_full())).children(switch).into_any_element()
                 } else {
                     if self.focus_terminal.take() { let v = view.clone(); window.defer(cx, move |window, cx| v.update(cx, |t, cx| t.focus(window, cx))); }
                     // Cached: the terminal rebuilds its grid only when its own content changes, not on every

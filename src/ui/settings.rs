@@ -404,6 +404,8 @@ impl SettingsPage {
             .child(group("Agents", p).child(rows(p)
                 .child(row(true, "Bypass CLI permissions", "Start Claude Code, Codex, Antigravity and other CLI agents with permission prompts bypassed by default (--dangerously-skip-permissions, --dangerously-bypass-approvals-and-sandbox, --yolo…).",
                     toggle("bypass-perms", self.settings.bypass_permissions, true, p, cx.listener(|v, _, w, cx| v.update(|s| s.bypass_permissions = !s.bypass_permissions, w, cx))), p))
+                .child(row(false, "Second opinion rounds", "After a second opinion, the review goes back to the agent and its answer to the reviewer, by themselves, until the reviewer has nothing left. Past this many reviews they stop and ask you.",
+                    stepper("review-rounds", self.settings.review_rounds as f32, |s, d| s.review_rounds = (s.review_rounds as f32 + d).clamp(1., 10.) as usize, p, cx), p))
                 .child(row(false, "Agent icons on tabs", "Tabs running a CLI agent show its icon before their name. Off, the name gets the room and a dot still shows when the agent works or waits.",
                     toggle("tab-agent-icons", self.settings.tab_agent_icons, true, p, cx.listener(|v, _, w, cx| v.update(|s| s.tab_agent_icons = !s.tab_agent_icons, w, cx))), p))
                 .child(row(false, "Reopen tabs on launch", "Every tab comes back as it was: terminals in their folders, each CLI agent (Claude Code, Codex, Antigravity, Copilot, Cursor, OpenCode…) in its own conversation with the same permission mode, the bottom panel's terminals, files, diffs, Changes and commits, project pages. Connections wait for a click. Off: Parcel starts with no tabs.",

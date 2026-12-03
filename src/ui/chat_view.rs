@@ -813,7 +813,7 @@ impl ChatView {
         let files = std::mem::take(&mut self.attachments);
         // The composer empties at once; the terminal gets the prompt over the next half second.
         self.input.update(cx, |i, cx| { i.set_value("", window, cx); i.focus(window, cx); });
-        self.term.update(cx, |t, cx| t.send_prompt_with(&files, &text, cx));
+        self.term.update(cx, |t, cx| { t.person_took_over(); t.send_prompt_with(&files, &text, cx) });
         if !text.is_empty() {
             if self.history.last() != Some(&text) { self.history.push(text.clone()); }
             if self.history.len() > HISTORY { self.history.remove(0); }

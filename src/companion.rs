@@ -28,6 +28,22 @@ pub struct AgentInfo {
     /// When it was last used (seconds since the epoch, 0 when not known): the phone says "2 min ago".
     #[serde(default)]
     pub used: u64,
+    /// A second opinion this agent takes part in, or one it can be given now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewInfo>,
+}
+
+/// Where a second opinion stands, as the phone shows it on the agent: a line, how it reads ("offer" one can be
+/// asked for, "working", "waiting" for the person in an agent, "ready" to hand back, "undecided" stopped to
+/// ask), what can be done now ("start", "stop", "send", "dismiss", "more", "finish"; see `Down::Review`) and
+/// the other agent's terminal, to go to.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ReviewInfo {
+    pub text: String,
+    pub tone: &'static str,
+    pub actions: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -126,6 +142,8 @@ impl PhoneFile {
 pub enum Down {
     /// A prompt for an agent: typed and sent, with files picked on the phone (photos, documents) attached.
     Send { id: String, text: String, #[serde(default)] files: Vec<PhoneFile> },
+    /// A second opinion on an agent, or the one it is in: one of `ReviewInfo::actions`.
+    Review { id: String, action: String },
     /// Close an agent's tab (the phone's swipe on a session).
     Close { id: String },
     /// One key by name ("enter", "escape", "up", "1", "y", "ctrl-c", "shift-tab").

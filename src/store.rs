@@ -118,11 +118,16 @@ pub struct Settings {
     /// click. Empty: the first installed agent other than the one being reviewed.
     #[serde(default)]
     pub review_agent: String,
+    /// How many times a reviewer looks before a second opinion stops to ask the person: the review goes back to
+    /// the agent, its answer to the reviewer, and so on, until they agree or this many reviews have been made.
+    #[serde(default = "default_review_rounds")]
+    pub review_rounds: usize,
     /// How each ship step an agent can do is routed, by step (see `ACTIONS`); steps not listed use the defaults.
     pub action_routes: BTreeMap<String, ActionRoute>,
 }
 
 fn default_deck_scope() -> String { "all".into() }
+fn default_review_rounds() -> usize { 3 }
 
 /// The ship steps an agent can do: (key, name).
 pub const ACTIONS: [(&str, &str); 7] = [
@@ -175,7 +180,7 @@ impl Default for Settings {
             terminal_font_family: String::new(), auto_hide_sidebars: true, shell: String::new(),
             update_channel: "stable".into(), auto_update: true, update_url: String::new(), editor_font_size: 12., menu_bar_servers: true, confirm_transfers: "smart".into(),
             browser_show_hidden: true, browser_folders_first: true, file_icons: "default".into(), bypass_permissions: true, commit_agent: default_commit_agent(), commit_style: default_commit_style(), hide_agent_credits: true, clean_hidden_chars: true, restore_session: true, onboarded: false, diff_split: false, tab_agent_icons: true, recent_count: default_recent_count(),
-            notify_waiting: true, notify_done: true, notify_failed: true, notify_uploads: true, notify_limits: false, notify_github: true, notify_background_only: true, notify_sound: false, sync_workspaces: false, relay_url: String::new(), max_open_goals: default_max_open_goals(), deck_scope: default_deck_scope(), auto_switch_accounts: false, last_new_tab: String::new(), review_agent: String::new(), action_routes: BTreeMap::new() }
+            notify_waiting: true, notify_done: true, notify_failed: true, notify_uploads: true, notify_limits: false, notify_github: true, notify_background_only: true, notify_sound: false, sync_workspaces: false, relay_url: String::new(), max_open_goals: default_max_open_goals(), deck_scope: default_deck_scope(), auto_switch_accounts: false, last_new_tab: String::new(), review_agent: String::new(), review_rounds: default_review_rounds(), action_routes: BTreeMap::new() }
     }
 }
 

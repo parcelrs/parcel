@@ -73,6 +73,10 @@ pub struct TerminalView {
     pub busy: bool,
     /// Started with a prompt on its command line: working from the moment it comes up, not waiting at its prompt.
     pub prompted: bool,
+    /// When the person last sent this agent a prompt of their own (Return at its prompt or queued while it
+    /// works, the chat's composer, the phone) or stopped its turn (Esc, ^C), not an answer to a question it
+    /// asked: a second opinion going back and forth by itself stops for them.
+    pub typed_at: Option<Instant>,
     /// True when an agent hook signals it is waiting for user approval or input.
     pub needs_attention: bool,
     /// What the agent asks while `needs_attention` is set (its question, the approval it needs), for notifications.
@@ -235,7 +239,7 @@ impl TerminalView {
                 if alive.is_err() { break; }
             }
         }).detach();
-        Self { id, term, notifier, focus: cx.focus_handle(), size, bounds: Rc::new(Cell::new(Bounds::default())), cwd, exited: false, font, font_size, dark: false, background: None, ready: false, agent: false, last_output: Instant::now(), busy: false, prompted: false, needs_attention: false, ask: None, active_command: None, active_agent: None, agent_session: None, agent_started: None, pending_size: None, sized: false, active_tool: None, last_command_exit: None, _lifetime: lifetime, scroll_remainder: 0., title: None, exit_code: None, local_files: true, cell_pixels: (8, 16), drop_paths: None, selecting: None, autoscroll: false, cell_px: Cell::new((8., 16.)), marked: String::new(), typing_until: Instant::now() }
+        Self { id, term, notifier, focus: cx.focus_handle(), size, bounds: Rc::new(Cell::new(Bounds::default())), cwd, exited: false, font, font_size, dark: false, background: None, ready: false, agent: false, last_output: Instant::now(), busy: false, prompted: false, typed_at: None, needs_attention: false, ask: None, active_command: None, active_agent: None, agent_session: None, agent_started: None, pending_size: None, sized: false, active_tool: None, last_command_exit: None, _lifetime: lifetime, scroll_remainder: 0., title: None, exit_code: None, local_files: true, cell_pixels: (8, 16), drop_paths: None, selecting: None, autoscroll: false, cell_px: Cell::new((8., 16.)), marked: String::new(), typing_until: Instant::now() }
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut App) { self.needs_attention = false; self.ask = None; self.focus.focus(window, cx); }
@@ -256,6 +260,9 @@ impl TerminalView {
     }
 
     pub fn send_prompt(&mut self, text: &str, cx: &mut Context<Self>) { self.send_prompt_with(&[], text, cx); }
+
+    /// The person spoke to this agent themselves (see `typed_at`).
+    pub fn person_took_over(&mut self) { self.typed_at = Some(Instant::now()); }
 
     /// `send_prompt` with files, the way a person would attach them in the agent's own input: each picture is
     /// pasted as its path on its own (Claude Code and Codex turn that into an attached "[Image #N]"), other files
@@ -493,6 +500,8 @@ impl TerminalView {
         // ⌃Tab, ⌃⇧Tab, ⌥Tab and ⌥⇧Tab switch tabs and projects in Parcel; they pass on to its key bindings.
         if k.key == "tab" && (m.control || m.alt) { return; }
         if self.exited { return; }
+        let interrupt = k.key == "escape" || (k.key == "c" && m.control && !m.shift);
+        if self.agent && !self.needs_attention && ((k.key == "enter" && !m.alt && !m.control && !m.shift) || (interrupt && self.busy)) { self.person_took_over(); }
         if k.key == "enter" && !m.alt && !m.control && !m.shift { self.started_turn(); }
         self.needs_attention = false; self.ask = None;
         let mode = *self.term.lock().mode();
