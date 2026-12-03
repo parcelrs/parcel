@@ -154,7 +154,8 @@ fn sha256_file(path: &Path) -> Result<String> {
 /// `progress(done, total)` is called as data arrives; a cached, verified file is reused.
 pub fn download(rel: &Release, progress: impl Fn(u64, u64)) -> Result<PathBuf> {
     let art = rel.artifacts.get(target()).ok_or_else(|| anyhow!("No download for {}", target()))?;
-    let name = art.url.rsplit('/').next().unwrap_or("update").split('?').next().unwrap_or("update").to_string();
+    // Only the last part of the address names the cached file (a `file://` one on Windows has backslashes).
+    let name = art.url.rsplit(['/', '\\']).next().unwrap_or("update").split('?').next().unwrap_or("update").to_string();
     let dir = cache_dir();
     std::fs::create_dir_all(&dir)?;
     let file = dir.join(format!("{}-{name}", rel.version));
