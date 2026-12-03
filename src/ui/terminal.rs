@@ -308,6 +308,8 @@ impl TerminalView {
     /// or a single character.
     pub fn send_key(&mut self, key: &str) {
         if self.exited { return; }
+        // Stopping the agent's turn from the chat or the phone is the person taking over, as at the keyboard.
+        if self.agent && self.busy && !self.needs_attention && matches!(key, "escape" | "ctrl-c") { self.person_took_over(); }
         if key == "enter" { self.started_turn(); }
         let mode = *self.term.lock().mode();
         let (name, shift, control) = match key { "shift-tab" => ("tab", true, false), "ctrl-c" => ("c", false, true), k => (k, false, false) };

@@ -406,7 +406,12 @@ impl Workspace {
             let stamp = cx.background_spawn(async move { cwd.and_then(|c| crate::git::work_stamp(&c)) }).await;
             let _ = this.update(cx, |ws, cx| {
                 if !ws.live(source, cx) { return ws.review_gone(reviewer, source, cx); }
-                let Some(r) = ws.reviews.iter_mut().rev().find(|r| r.reviewer == reviewer && r.state == ReviewState::Fixing && r.auto) else { return };
+                let Some(i) = ws.reviews.iter().rposition(|r| r.reviewer == reviewer && r.state == ReviewState::Fixing && r.auto) else { return };
+                // The person spoke to an agent while the work was stamped: theirs, not the review, goes first.
+                if ws.person_took_over(&ws.reviews[i], cx) { let r = &mut ws.reviews[i]; r.state = ReviewState::Sent; r.auto = false; return cx.notify(); }
+                let free = ws.free(source, cx);
+                let r = &mut ws.reviews[i];
+                if !free { r.state = ReviewState::Queued; r.pending = Some(prompt); return cx.notify(); }
                 r.stamp = stamp;
                 r.since = std::time::Instant::now();
                 if let Some(v) = ws.term_of(source) { v.update(cx, |v, cx| v.send_prompt(&prompt, cx)); }
@@ -447,6 +452,21 @@ impl Workspace {
         for r in self.reviews.iter_mut().filter(|r| r.auto) {
             if r.source == tab && matches!(r.state, ReviewState::Fixing | ReviewState::Relaying | ReviewState::Queued) { r.state = ReviewState::Sent; r.auto = false; r.pending = None; }
             if r.reviewer == tab && r.state == ReviewState::Asked { r.state = ReviewState::Ready; r.auto = false; }
+        }
+        cx.notify();
+    }
+
+    /// An agent that reports its turns through hooks went quiet with no Stop: Claude Code and Codex send none
+    /// for a turn the person stopped (Esc, ^C). A back-and-forth the person took over that way ends there.
+    pub(crate) fn review_went_quiet(&mut self, terminal: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab_of_terminal(terminal, cx) else { return };
+        let stopped: Vec<usize> = self.reviews.iter().enumerate()
+            .filter(|(_, r)| r.auto && ((r.source == tab && r.state == ReviewState::Fixing) || (r.reviewer == tab && r.state == ReviewState::Asked)))
+            .filter(|(_, r)| self.person_took_over(r, cx)).map(|(i, _)| i).collect();
+        for i in stopped {
+            let r = &mut self.reviews[i];
+            r.auto = false;
+            r.state = if r.state == ReviewState::Asked { ReviewState::Ready } else { ReviewState::Sent };
         }
         cx.notify();
     }

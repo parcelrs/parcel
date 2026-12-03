@@ -3624,6 +3624,8 @@ impl Workspace {
         cx.subscribe_in(&view, window, |ws, view, _: &terminal::TurnQuiet, window, cx| {
             let (id, agent) = { let v = view.read(cx); (v.id.clone(), v.active_agent.clone()) };
             if agent.as_deref().is_some_and(|a| !crate::hooks::reports_turns(a)) { ws.review_turn_ended(&id, window, cx); }
+            // An agent with hooks went quiet without a Stop: a turn the person stopped (Esc sends none).
+            else { ws.review_went_quiet(&id, cx); }
             // `parcel ls` shows it idle now.
             ws.sync_terminals(cx);
         }).detach();
