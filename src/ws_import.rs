@@ -457,8 +457,10 @@ mod tests {
     }
     #[test]
     fn file_uris_become_paths() {
-        assert_eq!(file_uri_path("file:///Users/me/My%20App").unwrap(), PathBuf::from("/Users/me/My App"));
-        assert_eq!(file_uri_path("file:///Users/me/%C3%BCr%C3%BCn").unwrap(), PathBuf::from("/Users/me/ürün"));
+        // On Windows a file URI carries the drive: "file:///C:/Users/…" is "C:/Users/…".
+        let (scheme, root) = if cfg!(windows) { ("file:///C:", "C:") } else { ("file://", "") };
+        assert_eq!(file_uri_path(&format!("{scheme}/Users/me/My%20App")).unwrap(), PathBuf::from(format!("{root}/Users/me/My App")));
+        assert_eq!(file_uri_path(&format!("{scheme}/Users/me/%C3%BCr%C3%BCn")).unwrap(), PathBuf::from(format!("{root}/Users/me/ürün")));
         assert!(file_uri_path("vscode-remote://x").is_none());
     }
     #[test]

@@ -1354,6 +1354,9 @@ mod tests {
             repo.cmd(&["init", "-q", "--initial-branch=main"]);
             repo.cmd(&["config", "user.name", "Test"]); repo.cmd(&["config", "user.email", "test@example.invalid"]);
             repo.cmd(&["config", "commit.gpgsign", "false"]); repo.cmd(&["config", "core.hooksPath", ".disabled-test-hooks"]);
+            // Git for Windows converts line endings by default, which turns "v1\n" into "v1\r\n" on checkout; the
+            // code under test runs with the repository's own settings, so they are pinned here.
+            repo.cmd(&["config", "core.autocrlf", "false"]);
             repo
         }
         fn output(&self, args: &[&str]) -> std::process::Output {
@@ -1516,7 +1519,8 @@ mod tests {
     #[test]
     fn literal_paths_and_whitespace_are_preserved_across_status_diff_and_history() {
         let repo = Repo::new();
-        let name = if cfg!(unix) { " leading\ntrailing " } else { " leading trailing " }; let path = repo.write(name, "first\n");
+        // (Windows drops a trailing space from a file name, and has no newline in one.)
+        let name = if cfg!(unix) { " leading\ntrailing " } else { " leading trailing" }; let path = repo.write(name, "first\n");
         assert_eq!(changes(&repo.0).unwrap()[0].path, name);
         stage(&repo.0, &[path.clone()]).unwrap();
         let state = status(&repo.0).unwrap(); assert_eq!(state.staged, 1); assert_eq!(state.untracked, 0);

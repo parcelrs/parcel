@@ -294,6 +294,8 @@ pub fn installed(tools: &[CliTool]) -> Vec<CliTool> {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+    // Runs the line in /bin/sh with printf; Windows has neither (its PowerShell quoting is checked below).
+    #[cfg(unix)]
     #[test]
     fn argv_is_not_interpreted_as_shell_syntax() {
         let values = ["a b", "", "one'two", "$(printf injected)", "a; echo injected", "two\nlines", "a\\b", "日本語"];

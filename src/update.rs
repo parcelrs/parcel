@@ -324,7 +324,12 @@ mod tests {
         let payload = dir.join("Parcel.tar.gz");
         std::fs::write(&payload, b"payload").unwrap();
         let sum = sha256_file(&payload).unwrap();
-        let manifest = |version: &str, sha: &str| format!(r#"{{"stable":{{"version":"{version}","date":"2026-11-01","notes":["Faster"],"artifacts":{{"{}":{{"url":"file://{}","sha256":"{sha}"}}}}}}}}"#, target(), payload.display());
+        // Built as JSON, not formatted: a Windows path has backslashes that must be escaped.
+        let manifest = |version: &str, sha: &str| {
+            let mut artifacts = serde_json::Map::new();
+            artifacts.insert(target().into(), serde_json::json!({"url": format!("file://{}", payload.display()), "sha256": sha}));
+            serde_json::json!({"stable": {"version": version, "date": "2026-11-01", "notes": ["Faster"], "artifacts": artifacts}}).to_string()
+        };
         let m = dir.join("latest.json");
         std::fs::write(&m, manifest("99.0.0", &sum)).unwrap();
         let url = format!("file://{}", m.display());
