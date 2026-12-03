@@ -48,12 +48,44 @@ impl Dimensions for Size {
     fn columns(&self) -> usize { self.cols }
 }
 
-pub struct Spawned { id: String, term: Arc<FairMutex<Term<Listener>>>, notifier: Notifier, rx: futures::channel::mpsc::UnboundedReceiver<TermEvent>, size: Size, cwd: PathBuf, lifetime: PtyLifetime, wake_pending: Arc<AtomicBool> }
+pub struct Spawned { id: String, term: Arc<FairMutex<Term<Listener>>>, listener: Listener, pty: Option<Pty>, held: Option<Launch>, rx: futures::channel::mpsc::UnboundedReceiver<TermEvent>, size: Size, cwd: PathBuf, wake_pending: Arc<AtomicBool> }
+
+/// The running process: where its input goes, and what ends it when the view goes.
+struct Pty { notifier: Notifier, lifetime: PtyLifetime }
+
+/// How a held terminal's process starts (see `TerminalView::held_with`).
+struct Launch { program: String, args: Vec<String>, env: std::collections::HashMap<String, String> }
+
+fn start_pty(launch: &Launch, cwd: &std::path::Path, term: &Arc<FairMutex<Term<Listener>>>, listener: &Listener, size: Size) -> anyhow::Result<Pty> {
+    let options = tty::Options {
+        shell: Some(tty::Shell::new(launch.program.clone(), launch.args.clone())),
+        working_directory: Some(cwd.to_path_buf()),
+        drain_on_exit: true,
+        env: launch.env.clone(),
+        #[cfg(target_os = "windows")]
+        escape_args: true,
+    };
+    let pty = tty::new(&options, WindowSize { num_lines: size.rows as u16, num_cols: size.cols as u16, cell_width: 8, cell_height: 16 }, 0)?;
+    #[cfg(unix)] let process_id = Some(pty.child().id());
+    #[cfg(not(unix))] let process_id = None;
+    let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)?;
+    let notifier = Notifier(event_loop.channel());
+    let lifetime = PtyLifetime { sender: event_loop.channel(), _process_id: process_id };
+    event_loop.spawn();
+    Ok(Pty { notifier, lifetime })
+}
 
 pub struct TerminalView {
     pub id: String,
     term: Arc<FairMutex<Term<Listener>>>,
-    notifier: Notifier,
+    listener: Listener,
+    /// The running process; None while the terminal is held (see `held_with`).
+    pty: Option<Pty>,
+    held: Option<Launch>,
+    /// Typed into a held terminal, sent once its process runs.
+    queued: Vec<u8>,
+    /// When the process was started (the loading state gives up some seconds after).
+    started: Option<Instant>,
     focus: FocusHandle,
     size: Size,
     bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -111,7 +143,6 @@ pub struct TerminalView {
     pub last_command_exit: Option<i32>,
     /// Card color, so the terminal blends into its rounded container.
     pub background: Option<Hsla>,
-    _lifetime: PtyLifetime,
     scroll_remainder: f32,
     pub title: Option<String>,
     pub exit_code: Option<i32>,
@@ -127,7 +158,7 @@ impl EventEmitter<TurnQuiet> for TerminalView {}
 
 impl TerminalView {
     /// Process id of the shell (or command) running in this terminal.
-    pub fn pid(&self) -> Option<u32> { self._lifetime._process_id }
+    pub fn pid(&self) -> Option<u32> { self.pty.as_ref().and_then(|p| p.lifetime._process_id) }
 
     /// Starts the shell and its PTY reader. Call `TerminalView::new` inside `cx.new` with the result.
     /// Starts `command` (an agent CLI) directly as the terminal's process, or the user's shell when None.
@@ -135,6 +166,16 @@ impl TerminalView {
     pub fn spawn(cwd: &std::path::Path, shell: &str, command: Option<&str>) -> anyhow::Result<Spawned> { Self::spawn_with(cwd, shell, command, Default::default()) }
 
     pub fn spawn_with(cwd: &std::path::Path, shell: &str, command: Option<&str>, extra_env: std::collections::HashMap<String, String>) -> anyhow::Result<Spawned> {
+        let mut s = Self::held_with(cwd, shell, command, extra_env);
+        let launch = s.held.take().expect("a held terminal has its launch");
+        s.pty = Some(start_pty(&launch, &s.cwd, &s.term, &s.listener, s.size)?);
+        Ok(s)
+    }
+
+    /// A terminal whose process is not started yet: its tab can show (in its loading state) while it waits its
+    /// turn, see `start`. Reopening many agents at once would otherwise have them all load their conversations
+    /// together, and the one in front would come up last.
+    pub fn held_with(cwd: &std::path::Path, shell: &str, command: Option<&str>, extra_env: std::collections::HashMap<String, String>) -> Spawned {
         let id = format!("term-{}", NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed));
         let size = Size { cols: 100, rows: 24 };
         let (tx, rx) = futures::channel::mpsc::unbounded();
@@ -149,26 +190,39 @@ impl TerminalView {
         env.extend(crate::hooks::terminal_env(&id, cwd, &program));
         if let Some(path) = augmented_path() { env.insert("PATH".into(), path); }
         env.extend(extra_env);
-        let options = tty::Options {
-            shell: Some(tty::Shell::new(program, args)),
-            working_directory: Some(cwd.to_path_buf()),
-            drain_on_exit: true,
-            env,
-            #[cfg(target_os = "windows")]
-            escape_args: true,
-        };
-        let pty = tty::new(&options, WindowSize { num_lines: size.rows as u16, num_cols: size.cols as u16, cell_width: 8, cell_height: 16 }, 0)?;
-        #[cfg(unix)] let process_id = Some(pty.child().id());
-        #[cfg(not(unix))] let process_id = None;
-        let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
-        let notifier = Notifier(event_loop.channel());
-        let lifetime = PtyLifetime { sender: event_loop.channel(), _process_id: process_id };
-        event_loop.spawn();
-        Ok(Spawned { id, term, notifier, rx, size, cwd: cwd.to_path_buf(), lifetime, wake_pending })
+        Spawned { id, term, listener, pty: None, held: Some(Launch { program, args, env }), rx, size, cwd: cwd.to_path_buf(), wake_pending }
+    }
+
+    /// Whether the process is still waiting its turn (see `held_with`).
+    pub fn held(&self) -> bool { self.held.is_some() }
+
+    /// Started a moment ago and not up yet: still loading (one that takes long stops counting after a while).
+    pub fn starting(&self) -> bool {
+        !self.ready && !self.exited && self.started.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(8))
+    }
+
+    /// Starts a held terminal's process at the size it has now (nothing when it already runs). What was typed
+    /// into it meanwhile goes in once it runs.
+    pub fn start(&mut self) {
+        let Some(launch) = self.held.take() else { return };
+        self.started = Some(Instant::now());
+        match start_pty(&launch, &self.cwd, &self.term, &self.listener, self.size) {
+            Ok(pty) => {
+                let queued = std::mem::take(&mut self.queued);
+                if !queued.is_empty() { pty.notifier.notify(queued); }
+                self.pty = Some(pty);
+            }
+            Err(e) => {
+                let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
+                parser.advance(&mut *self.term.lock(), format!("Could not start: {e}\r\n").as_bytes());
+                self.exited = true; self.ready = true;
+            }
+        }
     }
 
     pub fn new(s: Spawned, font: Font, font_size: Pixels, cx: &mut Context<Self>) -> Self {
-        let Spawned { id, term, notifier, mut rx, size, cwd, lifetime, wake_pending } = s;
+        let Spawned { id, term, listener, pty, held, mut rx, size, cwd, wake_pending } = s;
+        let started = pty.is_some().then(Instant::now);
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;
             while let Some(event) = rx.next().await {
@@ -197,7 +251,7 @@ impl TerminalView {
                         }
                         TermEvent::Title(title) => view.title = Some(title),
                         TermEvent::ResetTitle => view.title = None,
-                        TermEvent::PtyWrite(text) => view.notifier.notify(text.into_bytes()),
+                        TermEvent::PtyWrite(text) => view.write(text.into_bytes()),
                         TermEvent::ColorRequest(index, format) => {
                             let custom = view.term.lock().renderable_content().colors[index];
                             let color = custom.unwrap_or_else(|| match index {
@@ -222,16 +276,14 @@ impl TerminalView {
                 if had_wakeup { cx.background_executor().timer(std::time::Duration::from_millis(16)).await; }
             }
         }).detach();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_secs(10)).await;
-            let _ = this.update(cx, |v, cx| if !v.ready { v.ready = true; cx.emit(TerminalReady); cx.notify(); });
-        }).detach();
         // An agent that stops drawing is idle: every agent's working indicator animates, so a quiet screen for a
         // few seconds means a prompt is up, even when no hook said so (Codex, OpenCode, or a missed Stop).
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                 let alive = this.update(cx, |v, cx| {
+                    // Nothing drawn ten seconds after it started: the loading state gives way to whatever is there.
+                    if !v.ready && v.started.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(10)) { v.ready = true; cx.emit(TerminalReady); cx.notify(); }
                     if v.agent && v.busy && !v.exited && v.last_output.elapsed() >= std::time::Duration::from_secs(4) {
                         v.busy = false; v.active_tool = None; cx.emit(TurnQuiet); cx.notify();
                     }
@@ -239,12 +291,18 @@ impl TerminalView {
                 if alive.is_err() { break; }
             }
         }).detach();
-        Self { id, term, notifier, focus: cx.focus_handle(), size, bounds: Rc::new(Cell::new(Bounds::default())), cwd, exited: false, font, font_size, dark: false, background: None, ready: false, agent: false, last_output: Instant::now(), busy: false, prompted: false, typed_at: None, needs_attention: false, ask: None, active_command: None, active_agent: None, agent_session: None, agent_started: None, pending_size: None, sized: false, active_tool: None, last_command_exit: None, _lifetime: lifetime, scroll_remainder: 0., title: None, exit_code: None, local_files: true, cell_pixels: (8, 16), drop_paths: None, selecting: None, autoscroll: false, cell_px: Cell::new((8., 16.)), marked: String::new(), typing_until: Instant::now() }
+        Self { id, term, listener, pty, held, queued: vec![], started, focus: cx.focus_handle(), size, bounds: Rc::new(Cell::new(Bounds::default())), cwd, exited: false, font, font_size, dark: false, background: None, ready: false, agent: false, last_output: Instant::now(), busy: false, prompted: false, typed_at: None, needs_attention: false, ask: None, active_command: None, active_agent: None, agent_session: None, agent_started: None, pending_size: None, sized: false, active_tool: None, last_command_exit: None, scroll_remainder: 0., title: None, exit_code: None, local_files: true, cell_pixels: (8, 16), drop_paths: None, selecting: None, autoscroll: false, cell_px: Cell::new((8., 16.)), marked: String::new(), typing_until: Instant::now() }
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut App) { self.needs_attention = false; self.ask = None; self.focus.focus(window, cx); }
 
-    fn write(&self, bytes: impl Into<Vec<u8>>) { self.notifier.notify(bytes.into()); }
+    /// Sends input to the process. Typed into a held terminal, it starts it: the person wants it now.
+    fn write(&mut self, bytes: impl Into<Vec<u8>>) {
+        match &self.pty {
+            Some(pty) => pty.notifier.notify(bytes.into()),
+            None => { self.queued.extend(bytes.into()); self.start(); }
+        }
+    }
 
     /// Types `text` into the program running here as one paste (bracketed when it asks for that) and presses
     /// Return: a prompt sent to the agent in this tab.
@@ -271,6 +329,10 @@ impl TerminalView {
     /// takes the CR as part of the paste and leaves the prompt unsent.
     pub fn send_prompt_with(&mut self, files: &[PathBuf], text: &str, cx: &mut Context<Self>) {
         if self.exited { return; }
+        // Not started yet (a tab brought back held): it starts now, and the prompt waits for it to draw its screen,
+        // or it would be typed ahead into a program that is still loading.
+        let booting = self.held();
+        if booting { self.start(); }
         self.started_turn();
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
         let (images, others): (Vec<&PathBuf>, Vec<&PathBuf>) = files.iter().partition(|p| is_image_path(p));
@@ -295,6 +357,13 @@ impl TerminalView {
         self.typing_until = now + std::time::Duration::from_millis(steps.iter().map(|s| s.0).sum::<u64>());
         self.term.lock().scroll_display(alacritty_terminal::grid::Scroll::Bottom);
         cx.spawn(async move |this, cx| {
+            if booting {
+                for _ in 0..100 {
+                    cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                    if this.read_with(cx, |v, _| v.ready || v.exited).unwrap_or(true) { break; }
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
+            }
             for (wait, bytes) in steps {
                 if wait > 0 { cx.background_executor().timer(std::time::Duration::from_millis(wait)).await; }
                 let sent = this.update(cx, |v, _| { if v.exited { return false; } v.write(bytes); true });
@@ -364,7 +433,7 @@ impl TerminalView {
         {
             self.size = Size { cols, rows };
             self.term.lock().resize(self.size);
-            let _ = self.notifier.0.send(Msg::Resize(WindowSize { num_lines: rows as u16, num_cols: cols as u16, cell_width: f32::from(cw) as u16, cell_height: f32::from(ch) as u16 }));
+            if let Some(pty) = &self.pty { let _ = pty.notifier.0.send(Msg::Resize(WindowSize { num_lines: rows as u16, num_cols: cols as u16, cell_width: f32::from(cw) as u16, cell_height: f32::from(ch) as u16 })); }
         }
     }
 
@@ -608,7 +677,7 @@ impl TerminalView {
         }
     }
 
-    fn report_mouse(&self, button: u8, point: Point, release: bool, modifiers: Modifiers, mode: TermMode) {
+    fn report_mouse(&mut self, button: u8, point: Point, release: bool, modifiers: Modifiers, mode: TermMode) {
         let row = point.line.0 + self.term.lock().grid().display_offset() as i32;
         if let Some(bytes) = mouse_bytes(button, point.column.0, row.max(0) as usize, release, modifiers.shift, modifiers.alt, modifiers.control, mode.contains(TermMode::SGR_MOUSE)) { self.write(bytes); }
     }
@@ -892,6 +961,8 @@ impl Render for RemoteDrag {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_size(window, cx);
+        // A held terminal on screen starts now, at its real size.
+        if self.sized { self.start(); }
         let (cw, ch) = self.cell_size(window);
         let dark = self.dark;
         let font = self.font.clone();
@@ -1235,7 +1306,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn dropping_an_unattached_terminal_shuts_down_its_child() {
         let spawned = TerminalView::spawn(std::path::Path::new("/tmp"), "/bin/sh", Some("/bin/sleep 60")).unwrap();
-        let pid = spawned.lifetime._process_id.unwrap().to_string();
+        let pid = spawned.pty.as_ref().and_then(|p| p.lifetime._process_id).unwrap().to_string();
         drop(spawned);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {

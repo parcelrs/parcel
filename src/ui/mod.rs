@@ -1079,6 +1079,10 @@ impl Workspace {
         this.open_projects(initial, cx);
         if this.selected.is_none() { this.selected = this.projects.first().map(|p| p.key.clone()); }
         if let Some(k) = this.selected.clone() { this.expanded.insert(k); }
+        // The last session's tabs come back first, ahead of every scan below (git, usage, accounts) that would
+        // otherwise be sharing the machine with them. They don't wait for the CLI scan: the known tools are enough
+        // to start an agent. Only the main window: a second one starts empty rather than with a copy of the same tabs.
+        if !secondary { this.restore_session(window, cx); }
         this.refresh_project(cx);
         this.focus.focus(window, cx);
         this.start_notifications(window, cx);
@@ -1122,10 +1126,6 @@ impl Workspace {
             let tools = cx.background_spawn(async { crate::agents::installed(&crate::agents::cli_tools()) }).await;
             let t2 = tools.clone();
             let _ = this.update(cx, |ws, cx| { ws.cli_tools = tools; cx.notify(); });
-            // The last session's tabs need the CLI tools (to resume agents), so they open now.
-            let handle = this.update(cx, |ws, _| ws.window).ok();
-            // Only the main window: a second window starts empty rather than with a copy of the same tabs.
-            if let Some(handle) = handle { upd(&this, handle, cx, |ws, window, cx| if !ws.secondary { ws.restore_session(window, cx) }); }
             let updates = cx.background_spawn(async move { crate::cliupdate::check(&t2) }).await;
             let _ = this.update(cx, |ws, cx| { ws.cli_updates = updates; cx.notify(); });
         }).detach();
@@ -1133,6 +1133,8 @@ impl Workspace {
 
         // Agent spend: scanned in the background now and every two minutes (only changed logs are read).
         cx.spawn(async move |this, cx| {
+            // Not while the tabs are coming back: reading every agent's logs would share the machine with them.
+            cx.background_executor().timer(std::time::Duration::from_secs(6)).await;
             loop {
                 // Codex's limits are recorded with each scan, so its pace chart fills in over the week.
                 let (usage, history) = cx.background_spawn(async { crate::git::refresh_utc_offset(); let u = crate::usage::scan(); let h = crate::limit_history::record("codex", &u.codex_limits); (u, h) }).await;
@@ -3592,9 +3594,44 @@ impl Workspace {
         }
         self.terminal_open = session.bottom_open && !self.bottom_terms.is_empty();
         self.sync_terminals(cx);
-        self.scan_tab_talk(cx);
         if let Some(id) = active { self.activate_tab(id, cx); }
+        self.start_held_terminals(cx);
+        // Which conversation was last spoken in only orders lists: read after the tabs are up, not beside them.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+            let _ = this.update(cx, |ws, cx| ws.scan_tab_talk(cx));
+        }).detach();
         cx.notify();
+    }
+
+    /// Agents come back held (see `TerminalView::held_with`): each one that runs holds its whole conversation in
+    /// memory (a couple of hundred MB), and twenty at once push a laptop into swap, Parcel itself included. So
+    /// only what is shown starts: the tab in front at once (any tab that is drawn starts by itself, see its
+    /// `render`), then the other tabs of the shown project one after another, each when the one before has come
+    /// up. A tab of another project starts when it is first shown.
+    fn start_held_terminals(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // The project list may still be loading: wait for it for a while.
+            for _ in 0..80 {
+                match this.update(cx, |ws, cx| ws.start_next_held(cx)) { Ok(true) => {} _ => break }
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            }
+        }).detach();
+    }
+
+    /// One step of `start_held_terminals`: false once the shown tabs are all up.
+    fn start_next_held(&mut self, cx: &mut Context<Self>) -> bool {
+        let term_of = |t: &Tab| match &t.kind { TabKind::Terminal { view, .. } => Some(view.clone()), _ => None };
+        if let Some(v) = self.active_tab.and_then(|id| self.tab(id)).and_then(term_of).filter(|v| v.read(cx).held()) { v.update(cx, |v, cx| { v.start(); cx.notify(); }); }
+        let mut shown: Vec<(u128, usize, Entity<TerminalView>)> = self.visible_tabs(cx).into_iter()
+            .filter_map(|id| { let i = self.tabs.iter().position(|t| t.id == id)?; Some((self.tab_recency(id), i, term_of(&self.tabs[i])?)) }).collect();
+        if shown.is_empty() { return true; }
+        shown.sort_by_key(|(used, i, _)| (std::cmp::Reverse(*used), *i));
+        if shown.iter().any(|(_, _, v)| v.read(cx).starting()) { return true; }
+        match shown.into_iter().find(|(_, _, v)| v.read(cx).held()) {
+            Some((_, _, v)) => { v.update(cx, |v, cx| { v.start(); cx.notify(); }); true }
+            None => false,
+        }
     }
 
     /// How a saved terminal's agent starts again: its command, the shell line (continuing its conversation as
@@ -3602,7 +3639,8 @@ impl Workspace {
     fn agent_launch(&self, t: &crate::store::SavedTab, plan: Option<&ResumePlan>) -> Option<(String, String, HashMap<String, String>, String, Option<String>)> {
         let agent = saved_agent(t)?;
         let base = crate::resume::base(agent);
-        let mut tool = self.cli_tools.iter().find(|c| c.command == agent).or_else(|| self.cli_tools.iter().find(|c| crate::resume::base(&c.command) == base)).cloned()
+        let known = crate::agents::cli_tools();
+        let mut tool = self.cli_tools.iter().chain(&known).find(|c| c.command == agent).or_else(|| self.cli_tools.iter().chain(&known).find(|c| crate::resume::base(&c.command) == base)).cloned()
             // An agent started by typing its name in a shell, not one of the New menu's tools.
             .unwrap_or_else(|| crate::agents::CliTool { key: base.clone(), name: base.clone(), command: agent.to_string(), args: vec![] });
         if let Some(plan) = plan { tool.args.splice(0..0, plan.args.iter().cloned()); }
@@ -3612,11 +3650,19 @@ impl Workspace {
     }
 
     fn launch_terminal(&mut self, cwd: PathBuf, title: String, agent: Option<String>, command: Option<String>, env: HashMap<String, String>, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
+        self.launch_terminal_as(cwd, title, agent, command, env, false, window, cx)
+    }
+
+    /// `launch_terminal`; `held` opens the tab with its process waiting its turn (see `start_held_terminals`).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_terminal_as(&mut self, cwd: PathBuf, title: String, agent: Option<String>, command: Option<String>, env: HashMap<String, String>, held: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
         self.new_menu = false;
         let (font, size) = self.terminal_font(cx);
-        let spawned = match TerminalView::spawn_with(&cwd, &self.state.settings.shell, command.as_deref(), env) {
-            Ok(s) => s,
-            Err(e) => { crate::ui::toast(format!("Could not start terminal: {e}"), cx); return None; }
+        let spawned = if held { TerminalView::held_with(&cwd, &self.state.settings.shell, command.as_deref(), env) } else {
+            match TerminalView::spawn_with(&cwd, &self.state.settings.shell, command.as_deref(), env) {
+                Ok(s) => s,
+                Err(e) => { crate::ui::toast(format!("Could not start terminal: {e}"), cx); return None; }
+            }
         };
         let view = cx.new(|cx| { let mut terminal = TerminalView::new(spawned, font, size, cx); terminal.local_files = agent.as_deref() != Some("ssh"); terminal.agent = agent.as_deref().is_some_and(|a| a != "ssh"); terminal });
         cx.subscribe(&view, |_, _, _: &terminal::TerminalReady, cx| cx.notify()).detach();
@@ -3655,7 +3701,8 @@ impl Workspace {
                     Some((command, line, env, name, session)) => {
                         let cwd = plan.as_ref().map(|p| p.cwd.clone()).filter(|c| c.is_dir()).unwrap_or(cwd);
                         let title = t.name.clone().unwrap_or(name);
-                        let view = self.launch_terminal(cwd, title, Some(command), Some(line), env, window, cx);
+                        // Agents come back held and start a few at a time, the one in front first.
+                        let view = self.launch_terminal_as(cwd, title, Some(command), Some(line), env, true, window, cx);
                         let Some(view) = view else { return };
                         if let Some(id) = session { view.update(cx, |v, _| v.agent_session = Some(id)); }
                         if t.renamed { if let Some(id) = self.tabs.last().map(|x| x.id) { self.renamed_tabs.insert(id); } }
@@ -4044,8 +4091,10 @@ impl Workspace {
         self.deck_grid = false;
         if let Some(Tab { kind: TabKind::Terminal { view, .. }, .. }) = self.tab(id) {
             let v = view.clone();
-            v.update(cx, |term, _| { term.needs_attention = false; term.ask = None; });
-            if self.chat_tabs.contains_key(&id) { self.focus_chat.set(true); } else { self.focus_terminal.set(true); }
+            let chat = self.chat_tabs.contains_key(&id);
+            // Shown as chat, its terminal isn't drawn, so nothing else would start a tab brought back held.
+            v.update(cx, |term, _| { term.needs_attention = false; term.ask = None; if chat { term.start(); } });
+            if chat { self.focus_chat.set(true); } else { self.focus_terminal.set(true); }
         }
         // The project is selected before the row is drawn, so the tab stays in the filtered row.
         let key = self.tab(id).and_then(|t| self.tab_project(t, cx));
