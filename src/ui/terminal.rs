@@ -36,6 +36,10 @@ impl Drop for PtyLifetime { fn drop(&mut self) { let _ = self.sender.send(Msg::S
 
 pub struct TerminalReady;
 
+/// An agent's screen went quiet after it was working: its turn ended, as far as the screen can tell. For agents
+/// that report no turn end through hooks, the only sign there is.
+pub struct TurnQuiet;
+
 #[derive(Clone, Copy)]
 struct Size { cols: usize, rows: usize }
 impl Dimensions for Size {
@@ -67,6 +71,8 @@ pub struct TerminalView {
     pub last_output: Instant,
     /// True while a shell command (`preexec`) or CLI agent turn is actively running.
     pub busy: bool,
+    /// Started with a prompt on its command line: working from the moment it comes up, not waiting at its prompt.
+    pub prompted: bool,
     /// True when an agent hook signals it is waiting for user approval or input.
     pub needs_attention: bool,
     /// What the agent asks while `needs_attention` is set (its question, the approval it needs), for notifications.
@@ -113,6 +119,7 @@ pub struct TerminalView {
 }
 
 impl EventEmitter<TerminalReady> for TerminalView {}
+impl EventEmitter<TurnQuiet> for TerminalView {}
 
 impl TerminalView {
     /// Process id of the shell (or command) running in this terminal.
@@ -222,13 +229,13 @@ impl TerminalView {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                 let alive = this.update(cx, |v, cx| {
                     if v.agent && v.busy && !v.exited && v.last_output.elapsed() >= std::time::Duration::from_secs(4) {
-                        v.busy = false; v.active_tool = None; cx.notify();
+                        v.busy = false; v.active_tool = None; cx.emit(TurnQuiet); cx.notify();
                     }
                 });
                 if alive.is_err() { break; }
             }
         }).detach();
-        Self { id, term, notifier, focus: cx.focus_handle(), size, bounds: Rc::new(Cell::new(Bounds::default())), cwd, exited: false, font, font_size, dark: false, background: None, ready: false, agent: false, last_output: Instant::now(), busy: false, needs_attention: false, ask: None, active_command: None, active_agent: None, agent_session: None, agent_started: None, pending_size: None, sized: false, active_tool: None, last_command_exit: None, _lifetime: lifetime, scroll_remainder: 0., title: None, exit_code: None, local_files: true, cell_pixels: (8, 16), drop_paths: None, selecting: None, autoscroll: false, cell_px: Cell::new((8., 16.)), marked: String::new(), typing_until: Instant::now() }
+        Self { id, term, notifier, focus: cx.focus_handle(), size, bounds: Rc::new(Cell::new(Bounds::default())), cwd, exited: false, font, font_size, dark: false, background: None, ready: false, agent: false, last_output: Instant::now(), busy: false, prompted: false, needs_attention: false, ask: None, active_command: None, active_agent: None, agent_session: None, agent_started: None, pending_size: None, sized: false, active_tool: None, last_command_exit: None, _lifetime: lifetime, scroll_remainder: 0., title: None, exit_code: None, local_files: true, cell_pixels: (8, 16), drop_paths: None, selecting: None, autoscroll: false, cell_px: Cell::new((8., 16.)), marked: String::new(), typing_until: Instant::now() }
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut App) { self.needs_attention = false; self.ask = None; self.focus.focus(window, cx); }
@@ -240,6 +247,12 @@ impl TerminalView {
     /// A prompt or answer went to an agent: it is working until its screen says otherwise (or a hook does).
     fn started_turn(&mut self) {
         if self.agent && !self.needs_attention { self.busy = true; self.last_output = Instant::now(); }
+    }
+
+    /// The agent came up: at its prompt, or, when it was started with a prompt, already at work on it.
+    pub fn agent_came_up(&mut self) {
+        self.busy = std::mem::take(&mut self.prompted);
+        if self.busy { self.last_output = Instant::now(); }
     }
 
     pub fn send_prompt(&mut self, text: &str, cx: &mut Context<Self>) { self.send_prompt_with(&[], text, cx); }
@@ -398,6 +411,35 @@ impl TerminalView {
         if let Some(text) = self.term.lock().selection_to_string().filter(|s| !s.is_empty()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text)); true
         } else { false }
+    }
+
+    /// Reads this terminal's text from any thread (`parcel read`): its last `n` lines, scrollback included,
+    /// trailing blank lines and runs of blank lines folded away.
+    pub fn reader(&self) -> crate::hooks::ScreenReader {
+        let term = self.term.clone();
+        std::sync::Arc::new(move |n: usize| {
+            let term = term.lock();
+            let grid = term.grid();
+            let (rows, cols, history) = (grid.screen_lines() as i32, grid.columns(), grid.history_size() as i32);
+            let mut out: Vec<String> = vec![];
+            let mut blank = false;
+            for row in (-history..rows).rev() {
+                let line = &grid[Line(row)];
+                let text: String = (0..cols).map(|c| line[Column(c)].c).collect::<String>().replace('\0', " ");
+                let text = text.trim_end().to_string();
+                if text.trim().is_empty() {
+                    if !out.is_empty() && !blank { out.push(String::new()); }
+                    blank = true;
+                    continue;
+                }
+                blank = false;
+                out.push(text);
+                if out.len() >= n { break; }
+            }
+            while out.last().is_some_and(String::is_empty) { out.pop(); }
+            out.reverse();
+            out
+        })
     }
 
     /// The last `n` lines on screen that have words in them, without the box drawing agents frame text with.

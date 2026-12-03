@@ -73,7 +73,7 @@ impl Render for Workspace {
         // While a button's popup is open or something is dragged, no tooltips.
         POPUP_OPEN.store(cx.has_active_drag() || self.ws_menu || self.sort_menu || self.filter_menu || self.icon_menu || self.project_menu.is_some() || self.worktree_menu.is_some() || self.global_menu.is_some() || self.updates_open
             || self.new_menu || self.view_menu || self.open_in_menu || self.transfers_open || self.activity_open || self.more_menu || self.usage_open
-            || self.branch_menu.is_some() || self.app_update_open || self.ship_menu, std::sync::atomic::Ordering::Relaxed);
+            || self.branch_menu.is_some() || self.app_update_open || self.ship_menu || self.review_menu.is_some(), std::sync::atomic::Ordering::Relaxed);
 
         self.ensure_filter(window, cx);
         self.viewport_h.set(window.viewport_size().height);
@@ -254,6 +254,7 @@ impl Render for Workspace {
                         .child(opt("opt-hidden", "Show hidden files", hidden, true, cx))
                         .child(opt("opt-folders", "Folders first", folders, false, cx))
                 }))
+            .when(self.review_menu.is_some(), |d| d.child(div().id("review-scrim").absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, cx.listener(|ws, _, _, cx| { ws.review_menu = None; cx.notify(); }))).child(drop_in(self.render_review_menu(&p, cx), self.pop_progress("review-menu", window))))
             .when(self.new_menu, |d| d.child(div().id("newmenu-scrim").absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, cx.listener(|ws, _, _, cx| { ws.new_menu = false; cx.notify(); }))).child(drop_in(self.render_new_menu(&p, cx), self.pop_progress("render_new_menu", window))))
             .when_some(self.global_menu, |d, (i, y)| d.child(div().id("gmenu-scrim").absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, cx.listener(|ws, _, _, cx| { ws.global_menu = None; cx.notify(); }))).child(drop_in(self.render_global_menu(i, y, &p, cx), self.pop_progress("global-menu", window))))
             .when((self.project_picker.is_some() && self.picker_pinned) || self.project_menu.is_some(), |d| d.child(div().id("picker-scrim").absolute().inset_0()
@@ -2467,6 +2468,17 @@ impl Workspace {
                                     })
                                 })
                             };
+                            // Another agent's review of this one's work (see `review`).
+                            let reviewers = if ws.read(cx).can_review(id, cx) { ws.read(cx).reviewers_for(id, cx) } else { vec![] };
+                            let menu = if reviewers.is_empty() { menu } else {
+                                let weak = this.clone();
+                                menu.submenu_with_icon(Some(Icon::new(IconName::Eye)), "Second Opinion", w, cx, move |sub, _, _| {
+                                    reviewers.iter().fold(sub, |sub, t| {
+                                        let (weak, tool) = (weak.clone(), t.clone());
+                                        sub.item(PopupMenuItem::new(t.name.replace(" Legacy", "")).on_click(move |_, w, cx| { let _ = weak.update(cx, |ws, cx| ws.second_opinion(id, Some(tool.clone()), w, cx)); }))
+                                    })
+                                })
+                            };
                             let menu = if terminal { menu.separator() } else { menu };
                             ws.read(cx).tab_menu_close(id, menu, this.clone(), cx)
                         }
@@ -2524,12 +2536,17 @@ impl Workspace {
                 // Terminal | Chat for agent tabs while the terminal is shown, in the pane's top-right corner on a
                 // fade into the card, so text running under it fades out instead of colliding. It takes its own
                 // clicks (the terminal under it doesn't start a selection) and lets scrolling through.
-                let switch = (!chat && agent.as_deref().is_some_and(super::chat_view::chat_supported)).then(|| {
+                // A second opinion's controls sit before it, in the same corner (see `review`).
+                let review = if chat || loading { None } else { self.render_review_corner(tab_id, p, window, cx) };
+                let segmented = (!chat && agent.as_deref().is_some_and(super::chat_view::chat_supported)).then(|| {
                     let this = cx.entity().downgrade();
-                    div().absolute().top_0().right_0().pl(px(28.)).pr(px(8.)).py(px(5.)).block_mouse_except_scroll()
+                    metrics::segmented("chat-switch", &["Terminal", "Chat"], chat as usize, self.ui_size() - 2., p, window, cx,
+                        move |i, w, cx| { let _ = this.update(cx, |ws, cx| ws.set_chat(tab_id, i == 1, w, cx)); })
+                });
+                let switch = (review.is_some() || segmented.is_some()).then(|| {
+                    h_flex().absolute().top_0().right_0().pl(px(28.)).pr(px(8.)).py(px(5.)).gap_2().items_center().block_mouse_except_scroll()
                         .bg(linear_gradient(90., linear_color_stop(p.card.opacity(0.), 0.), linear_color_stop(p.card, 0.35)))
-                        .child(metrics::segmented("chat-switch", &["Terminal", "Chat"], chat as usize, self.ui_size() - 2., p, window, cx,
-                            move |i, w, cx| { let _ = this.update(cx, |ws, cx| ws.set_chat(tab_id, i == 1, w, cx)); }))
+                        .children(review).children(segmented)
                 });
                 if let Some(chat) = self.chat_tabs.get(&tab_id).filter(|_| chat).cloned() {
                     if self.focus_chat.take() { let input = chat.read(cx).input.clone(); window.defer(cx, move |window, cx| input.update(cx, |i, cx| i.focus(window, cx))); }
@@ -4351,6 +4368,8 @@ fn entry_of(path: &Path) -> LocalEntry {
     LocalEntry { path: path.to_path_buf(), name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), is_dir: false, size: 0 }
 }
 
+pub(super) fn tool_rank_of(command: &str) -> usize { tool_rank(command) }
+
 fn tool_rank(command: &str) -> usize {
     const ORDER: [&str; 16] = ["claude", "codex", "copilot", "cursor-agent", "opencode", "qwen", "kimi", "grok", "kiro-cli", "droid", "agy", "hermes", "pi", "omp", "prime-agent", "fx"];
     ORDER.iter().position(|c| *c == command).unwrap_or(ORDER.len())
@@ -4664,7 +4683,7 @@ fn tip_for(id: &str) -> Option<&'static str> {
     })
 }
 
-fn tip_button(id: &'static str, icon: IconName, tip: &'static str, p: &Palette, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> impl IntoElement {
+pub(super) fn tip_button(id: &'static str, icon: IconName, tip: &'static str, p: &Palette, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> impl IntoElement {
     div().id(id).size(px(22.)).flex().flex_shrink_0().items_center().justify_center().rounded(px(6.)).cursor_pointer().hover(|d| d.bg(p.control_hover)).active(|d| d.bg(p.control_press))
         .tip(tip)
         .child(Icon::new(icon).size(px(13.)).text_color(p.icon)).on_click(on_click)
@@ -4943,6 +4962,11 @@ impl Workspace {
             menu = menu.item(item("Rename…".into(), IconName::Pencil).on_click(run(std::rc::Rc::new(move |ws, w, cx| ws.rename_tab(id, w, cx)))));
             if !ssh && cwd.is_dir() {
                 menu = menu.item(item("New Terminal in Same Folder".into(), IconName::SquareTerminal).on_click(run(std::rc::Rc::new(move |ws, w, cx| ws.open_terminal_in(cwd.clone(), w, cx)))));
+            }
+            // A second opinion on this agent's work, or this reviewer's review handed back.
+            if let Some(r) = self.review_of_tab(id).filter(|r| r.reviewer == id && matches!(self.review_show(r, cx), super::review::ReviewShow::Ready)) {
+                let whom = self.tab_agent(r.source, cx).map(|a| super::notifications::agent_name(&a)).unwrap_or_else(|| "the agent".into());
+                menu = menu.separator().item(item(format!("Send Review to {whom}"), IconName::CornerDownLeft).on_click(run(std::rc::Rc::new(move |ws, _, cx| ws.hand_back(id, cx)))));
             }
             if agent.is_some() && !ssh {
                 let on = self.state.settings.tab_agent_icons;

@@ -553,7 +553,10 @@ def footer():
         lines.append("")
     if not state["box"]:
         out.write("\n".join(lines) + ("\n" if lines else "")); state["footer"] = len(lines); return
-    typed = state["typed"][-(w - 6):]
+    typed = state["typed"]
+    # A paste of several lines shows as Claude Code shows it, one placeholder.
+    if "\n" in typed: typed = f"[Pasted text #1 +{typed.count(chr(10))} lines]"
+    typed = typed[-(w - 6):]
     lines.append(GRAY + "╭" + "─" * (w - 2) + "╮" + R)
     lines.append(GRAY + "│" + R + " > " + typed + " " * (w - 5 - len(typed)) + GRAY + "│" + R)
     lines.append(GRAY + "╰" + "─" * (w - 2) + "╯" + R)
@@ -596,8 +599,12 @@ def keys():
             if j < len(data) and data[j] == "[":
                 j += 1
                 while j < len(data) and not (data[j].isalpha() or data[j] == "~"): j += 1
+            seq = data[i + 1:j + 1]
+            if seq == "[200~": state["paste"] = True
+            elif seq == "[201~": state["paste"] = False
             i = j + 1; continue
-        if c in "\r\n":
+        if c in "\r\n" and state.get("paste"): state["typed"] += "\n"
+        elif c in "\r\n":
             text, state["typed"] = state["typed"], ""
             if on_enter[0]: on_enter[0](text)
         elif c in "\x7f\b": state["typed"] = state["typed"][:-1]
@@ -660,15 +667,26 @@ def done():
     def reply(text):
         if not text.strip(): return
         state["idle"] = False
-        prompt(text.strip())
-        say("This is Parcel's demo, so nothing runs here. In your own project, Claude Code would now work on that, and you would see each step here and in the chat.", 1.6)
+        if text.startswith("A second opinion from") and project == "ledger-cli":
+            # Parcel handed a reviewer's review back: the points are checked and fixed, as asked.
+            log("user", text.strip())
+            hook("UserPromptSubmit", prompt=text.strip())
+            emit("", f"{GRAY}>{R} {text.splitlines()[0]}", f"  {GRAY}[Pasted text #1 +{text.count(chr(10))} lines]{R}")
+            say("Codex is right on both points. An empty statement panics on the header row, and a quoted payee with a comma (\"Acme, Inc.\") is split into two columns, so the amount is read from the wrong one. Fixing both.", 1.4)
+            edit("src/csv_import.rs", 14, ["    let header = rows.next().unwrap();"], ["    let Some(header) = rows.next() else { return Ok(vec![]) };"], 1.1)
+            edit("src/csv_import.rs", 22, ["    let fields: Vec<&str> = line.split(',').collect();"], ["    let fields = split_quoted(line);"], 1.1)
+            tool("Bash", "cargo test", "running 5 tests … test result: ok. 5 passed; 0 failed; finished in 0.02s", 2.2, {"command": "cargo test"}, "Testing")
+            say("Both fixed: an empty statement imports nothing instead of panicking, and quoted payees keep their commas. Two new tests cover them (empty_statement_imports_nothing, quoted_payee_keeps_comma); 5 passed. Nothing in the review I disagree with.", 0.8)
+        else:
+            prompt(text.strip())
+            say("This is Parcel's demo, so nothing runs here. In your own project, Claude Code would now work on that, and you would see each step here and in the chat.", 1.6)
         state["status"], state["idle"] = None, True
         hook("Stop"); emit("")
     on_enter[0] = reply
     while True: wait(3600)
 
-# The welcome box, the title Claude Code sets, the prompt.
-out.write("\033]0;" + title + "\007")
+# The welcome box, the title Claude Code sets, the prompt. Pastes come bracketed, as Claude Code asks for.
+out.write("\033]0;" + title + "\007\033[?2004h")
 w = min(width(), 64)
 here = cwd.replace(os.path.expanduser("~"), "~", 1)
 def box(plain, color=""):
@@ -756,6 +774,134 @@ else:
     done()
 EOF
 
+# A stand-in for Codex giving a second opinion on the ledger-cli agent's CSV import (Parcel links the two tabs:
+# "Codex is reviewing" on Claude Code's tab, then "Send to Claude Code"). It looks like Codex in the terminal,
+# reads the other agent's last reply with `parcel read`, reports its state through the hook as `codex`, and
+# writes its conversation in Codex's own log format, so the review Parcel hands back is the one shown here.
+#   .demo-codex.py <logs folder>
+file "$DEMO/.demo-codex.py" <<'EOF'
+import json, os, sys, time, uuid, shutil, select, textwrap, random, subprocess, urllib.request, datetime as dt
+logs = sys.argv[1]
+cwd = os.getcwd()
+port = os.environ.get("PARCEL_HOOK_PORT", "")
+term_id = os.environ.get("PARCEL_TERMINAL_ID", "")
+sid = str(uuid.uuid4())
+now = dt.datetime.now(dt.timezone.utc)
+iso = lambda: dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+home = os.environ.get("CODEX_HOME") or os.path.join(logs, "codex")
+tdir = os.path.join(home, "sessions", now.strftime("%Y/%m/%d"))
+os.makedirs(tdir, exist_ok=True)
+tpath = os.path.join(tdir, "rollout-%s-%s.jsonl" % (now.strftime("%Y-%m-%dT%H-%M-%S"), sid))
+def log(kind, payload):
+    with open(tpath, "a") as f: f.write(json.dumps({"type": kind, "timestamp": iso(), "payload": payload}) + "\n")
+log("session_meta", {"id": sid, "cwd": cwd})
+log("turn_context", {"model": "gpt-6.1-sol", "cwd": cwd})
+
+def hook(event, tool="", prompt=None):
+    if not port: return
+    body = {"event": event, "terminalId": term_id, "agent": "codex", "toolName": tool, "cwd": cwd, "session_id": sid, "transcript_path": tpath}
+    if prompt is not None: body["prompt"] = prompt
+    try: urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%s/hook" % port, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=1).read()
+    except Exception: pass
+
+R, B, DIM = "\033[0m", "\033[1m", "\033[2m"
+GRAY, CYAN, GREEN, MAG = "\033[38;2;136;136;136m", "\033[38;2;80;160;220m", "\033[38;2;44;160;76m", "\033[38;2;170;110;220m"
+out = sys.stdout
+width = lambda: max(50, min(shutil.get_terminal_size((100, 30)).columns, 110))
+state = {"status": None, "since": 0., "footer": 0, "typed": "", "idle": False}
+
+def footer():
+    lines = []
+    if state["status"]:
+        secs = int(time.time() - state["since"])
+        dots = "•" if int(time.time() * 2) % 2 else "◦"
+        lines += [f"{MAG}{dots}{R} {B}{state['status']}{R} {GRAY}({secs}s • esc to interrupt){R}", ""]
+    lines.append(f"{B}›{R} " + (state["typed"] or GRAY + "Ask Codex to do anything" + R))
+    lines.append(f"  {GRAY}⏎ send   ⇧⏎ newline   ⌃T transcript   ⌃C quit{R}")
+    out.write("\n".join(lines) + "\n"); state["footer"] = len(lines)
+
+def clear():
+    if state["footer"]: out.write(f"\033[{state['footer']}F\033[J")
+    state["footer"] = 0
+
+def emit(*lines):
+    clear()
+    for l in lines: out.write(l + "\n")
+    footer(); out.flush()
+
+fd = sys.stdin.fileno()
+try:
+    import termios, tty
+    saved = termios.tcgetattr(fd); tty.setcbreak(fd)
+    import atexit; atexit.register(lambda: termios.tcsetattr(fd, termios.TCSADRAIN, saved))
+except Exception: pass
+
+def wait(secs, status=None):
+    if status: state["status"], state["since"] = status, time.time()
+    end = time.time() + secs
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.15)
+        if r:
+            try: os.read(fd, 1024)
+            except OSError: pass
+        clear(); footer(); out.flush()
+
+def wrap(text, first="  ", rest="  "):
+    w = width() - 4
+    return [(first if i == 0 else rest) + l for i, l in enumerate(textwrap.wrap(text, w) or [""])]
+
+def ran(cmd, result, secs, status="Working"):
+    hook("PreToolUse", "Bash")
+    wait(secs, status)
+    log("response_item", {"type": "function_call", "name": "shell", "arguments": json.dumps({"command": ["bash", "-lc", cmd]}), "call_id": "call_" + uuid.uuid4().hex[:12]})
+    emit("", f"{GREEN}•{R} {B}Ran{R} {cmd}", *[f"  {GRAY}└{R} {l}" if i == 0 else f"    {l}" for i, l in enumerate(result)])
+    hook("PostToolUse", "Bash")
+
+# The header Codex draws, the title it sets.
+out.write("\033]0;Codex\007")
+here = cwd.replace(os.path.expanduser("~"), "~", 1)
+w = min(width(), 60)
+box = lambda t: GRAY + "│" + R + " " + t + " " * max(0, w - 3 - len(t.replace(B, "").replace(R, "").replace(GRAY, ""))) + GRAY + "│" + R
+print(GRAY + "╭" + "─" * (w - 2) + "╮" + R)
+print(box(f"{B}>_ OpenAI Codex{R} {GRAY}(v0.98.0){R}"))
+print(box(""))
+print(box(f"{GRAY}model:{R}     gpt-6.1-sol   {GRAY}/model to change{R}"))
+print(box(f"{GRAY}directory:{R} {here}"))
+print(GRAY + "╰" + "─" * (w - 2) + "╯" + R)
+footer(); out.flush()
+hook("agent_start")
+
+ask = ("Second opinion: Claude Code just worked in this repository (branch main). Review its work. Don't edit any files; this is a review only.\n\n"
+       "What it was asked:\nAdd CSV import for bank statements: `ledger import statement.csv`\n\nChanged files:\nM src/main.rs\nA src/csv_import.rs\n\n"
+       "Read them with `git diff`. Reply with the problems first, most serious first, each with file:line and why it matters.")
+log("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": ask}]})
+hook("UserPromptSubmit", prompt=ask)
+emit("", f"{B}›{R} Second opinion: Claude Code just worked in this repository (branch main). Review its",
+     "  work. Don't edit any files; this is a review only.", f"  {GRAY}[+9 lines]{R}")
+
+# Waits for the agent it reviews to finish its turn (a real reviewer is asked once it has).
+wait(7.5, "Working")
+ran("parcel read claude --reply", ["# Claude Code (term-3), idle · last reply", "CSV import works: `ledger import statement.csv` turns each row into a", "transaction. Tests: parses_quoted_payee, parses_negative_amounts… (3 passed)"], 1.6)
+ran("git diff --stat", ["src/csv_import.rs | 58 ++++++++++++++++++++++++++", "src/main.rs       |  1 +"], 1.4)
+ran("sed -n '1,60p' src/csv_import.rs", ["pub fn import(path: &Path) -> Result<Vec<Transaction>> {", "… (58 lines)"], 1.6)
+ran("cargo test", ["test result: ok. 3 passed; 0 failed"], 2.2)
+wait(2.4, "Thinking")
+review = [
+    "Two problems, most serious first:",
+    "1. src/csv_import.rs:14 — `rows.next().unwrap()` panics on an empty statement (a bank export with no rows for the month is common). Return an empty list instead.",
+    "2. src/csv_import.rs:22 — each line is split on every comma, so a quoted payee like \"Acme, Inc.\" becomes two columns and the amount is read from the wrong one. The test parses_quoted_payee only covers a payee without a comma. Honour the quotes (or use the csv crate).",
+    "The rest matches the request: `ledger import statement.csv` is wired up in src/main.rs and the three tests pass.",
+]
+log("response_item", {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "\n\n".join(review)}]})
+state["status"] = None
+lines = [GRAY + "─ Worked for 17s " + "─" * max(0, width() - 20) + R, ""]
+for k, para in enumerate(review):
+    lines += wrap(para, f"{GREEN}•{R} " if k == 0 else "  ", "  ") + [""]
+emit("", *lines[:-1])
+hook("Stop")
+while True: wait(3600)
+EOF
+
 # The tabs Parcel opens with (rewritten on every launch, so the deck shows up each time): the acme-store
 # page and three agents at work, each in its own project: two in Client work, one in Own products.
 python3 -I - "$DEMO" "$DATA" <<'EOF'
@@ -775,6 +921,9 @@ state["session"] = {
     agent("acme-store", "busy", "✳ Apple Pay checkout"),
     agent("studio-site", "ask", "✳ Portfolio grid"),
     agent("ledger-cli", "idle", "✳ CSV import"),
+    # Codex's second opinion on that CSV import, linked to it (review_of: its place in this list).
+    {"kind": "terminal", "cwd": os.path.join(demo, "ledger-cli"), "name": "Second opinion", "review_of": 3,
+     "command": " ".join(shlex.quote(a) for a in ["python3", "-I", os.path.join(demo, ".demo-codex.py"), logs])},
   ],
   "active": 1, "bottom": [], "bottom_open": False,
 }

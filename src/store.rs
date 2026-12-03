@@ -114,6 +114,10 @@ pub struct Settings {
     /// or empty for a plain terminal. The menu beside it still offers every agent.
     #[serde(default)]
     pub last_new_tab: String,
+    /// The agent asked for a second opinion last ("codex", "agy"…): the Second opinion button asks it with one
+    /// click. Empty: the first installed agent other than the one being reviewed.
+    #[serde(default)]
+    pub review_agent: String,
     /// How each ship step an agent can do is routed, by step (see `ACTIONS`); steps not listed use the defaults.
     pub action_routes: BTreeMap<String, ActionRoute>,
 }
@@ -171,7 +175,7 @@ impl Default for Settings {
             terminal_font_family: String::new(), auto_hide_sidebars: true, shell: String::new(),
             update_channel: "stable".into(), auto_update: true, update_url: String::new(), editor_font_size: 12., menu_bar_servers: true, confirm_transfers: "smart".into(),
             browser_show_hidden: true, browser_folders_first: true, file_icons: "default".into(), bypass_permissions: true, commit_agent: default_commit_agent(), commit_style: default_commit_style(), hide_agent_credits: true, clean_hidden_chars: true, restore_session: true, onboarded: false, diff_split: false, tab_agent_icons: true, recent_count: default_recent_count(),
-            notify_waiting: true, notify_done: true, notify_failed: true, notify_uploads: true, notify_limits: false, notify_github: true, notify_background_only: true, notify_sound: false, sync_workspaces: false, relay_url: String::new(), max_open_goals: default_max_open_goals(), deck_scope: default_deck_scope(), auto_switch_accounts: false, last_new_tab: String::new(), action_routes: BTreeMap::new() }
+            notify_waiting: true, notify_done: true, notify_failed: true, notify_uploads: true, notify_limits: false, notify_github: true, notify_background_only: true, notify_sound: false, sync_workspaces: false, relay_url: String::new(), max_open_goals: default_max_open_goals(), deck_scope: default_deck_scope(), auto_switch_accounts: false, last_new_tab: String::new(), review_agent: String::new(), action_routes: BTreeMap::new() }
     }
 }
 
@@ -198,7 +202,11 @@ pub struct SavedTab { pub kind: String, pub cwd: Option<PathBuf>, pub agent: Opt
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub renamed: bool,
     /// The project the tab belonged to, so it stays in that project's row when its folder is gone (a worktree
     /// deleted under a running agent) and comes back there.
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub project: Option<String> }
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub project: Option<String>,
+    /// A second opinion: the saved tab (its place in the list) whose agent's work this tab's agent reviews,
+    /// and whether the review was already handed back.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub review_of: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub review_sent: bool }
 
 /// A command run from a project page, kept for its Recent list.
 #[derive(Clone, Default, Serialize, Deserialize)]

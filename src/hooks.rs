@@ -97,6 +97,37 @@ type Subscribers = Mutex<Vec<futures::channel::mpsc::UnboundedSender<HookEvent>>
 
 static SUBSCRIBERS: OnceLock<Subscribers> = OnceLock::new();
 static HOOK_PORT: OnceLock<Option<u16>> = OnceLock::new();
+/// Asked of `parcel ls` / `parcel read`: the hook port is on 127.0.0.1, which every account on the computer
+/// can reach, so reading a terminal takes this secret, given only to Parcel's own terminals (and kept in a
+/// file only its owner can read).
+static READ_TOKEN: OnceLock<String> = OnceLock::new();
+
+/// Reads a terminal's last `n` lines (scrollback included) from any thread.
+pub type ScreenReader = std::sync::Arc<dyn Fn(usize) -> Vec<String> + Send + Sync>;
+
+/// A terminal as `parcel ls` and `parcel read` see it. The workspace keeps the list current
+/// (`set_terminals`); the hook server answers from it on its own thread, so a read never waits for the UI.
+#[derive(Clone)]
+pub struct TermInfo {
+    pub id: String,
+    /// The tab's name ("CSV import", "Terminal").
+    pub title: String,
+    /// The agent's command (`claude`, `codex`…) and how it is called ("Claude Code"), for an agent.
+    pub agent: Option<(String, String)>,
+    pub cwd: PathBuf,
+    /// "working", "waiting" or "idle".
+    pub state: &'static str,
+    /// The agent's conversation, for its last reply.
+    pub session: Option<String>,
+    pub screen: ScreenReader,
+}
+
+static TERMINALS: Mutex<Vec<TermInfo>> = Mutex::new(Vec::new());
+
+/// Replaces the terminals `parcel ls` lists.
+pub fn set_terminals(list: Vec<TermInfo>) {
+    if let Ok(mut t) = TERMINALS.lock() { *t = list; }
+}
 
 fn subscribers() -> &'static Subscribers {
     SUBSCRIBERS.get_or_init(|| Mutex::new(Vec::new()))
@@ -104,7 +135,11 @@ fn subscribers() -> &'static Subscribers {
 
 /// Directory where Parcel stores its shell wrappers, shims, and hook scripts (`~/.parcel`).
 pub fn runtime_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join(".parcel")
+    // Tests get a folder of their own: a test run must not rewrite the running app's port, token or scripts.
+    #[cfg(test)]
+    { std::env::temp_dir().join(format!("parcel-test-{}", std::process::id())) }
+    #[cfg(not(test))]
+    { dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join(".parcel") }
 }
 
 /// Keeps Claude Code from adding itself to commits and pull requests when "Hide agent credits" is on:
@@ -167,6 +202,7 @@ pub fn terminal_env(terminal_id: &str, cwd: &Path, shell: &str) -> std::collecti
         env.insert("PARCEL_HOOK_PORT".into(), port.to_string());
     }
     env.insert("PARCEL_TERMINAL_ID".into(), terminal_id.to_string());
+    if let Some(token) = READ_TOKEN.get() { env.insert("PARCEL_HOOK_TOKEN".into(), token.clone()); }
     env.insert("PARCEL_WORKSPACE_ROOT".into(), cwd.display().to_string());
     env.insert("PARCEL_RUNTIME_ROOT".into(), root.display().to_string());
     env.insert("PARCEL_MANAGED_TERMINAL".into(), "1".into());
@@ -204,6 +240,8 @@ fn start_server(root: &Path) -> Option<u16> {
     let port = listener.local_addr().ok()?.port();
     let _ = std::fs::create_dir_all(root);
     let _ = std::fs::write(root.join("hook-port"), format!("{port}\n"));
+    let token = READ_TOKEN.get_or_init(|| uuid::Uuid::new_v4().simple().to_string());
+    write_private(&root.join("hook-token"), token);
 
     std::thread::Builder::new()
         .name("parcel-hook-server".into())
@@ -218,6 +256,18 @@ fn start_server(root: &Path) -> Option<u16> {
     Some(port)
 }
 
+/// Writes a file only its owner can read (the read token).
+fn write_private(path: &Path, content: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(path);
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) { let _ = writeln!(f, "{content}"); }
+    }
+    #[cfg(not(unix))]
+    { let _ = std::fs::write(path, format!("{content}\n")); }
+}
+
 fn handle_connection(mut stream: std::net::TcpStream) {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -228,6 +278,17 @@ fn handle_connection(mut stream: std::net::TcpStream) {
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.len() >= 65536 {
                     break;
+                }
+                // `parcel ls` / `parcel read`: a question, answered from the terminal list.
+                if buf.starts_with(b"GET ") {
+                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    let target = head.lines().next().and_then(|l| l.split(' ').nth(1)).unwrap_or("/");
+                    let (code, body) = answer(target);
+                    let status = if code == 200 { "200 OK" } else if code == 403 { "403 Forbidden" } else { "404 Not Found" };
+                    let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                    return;
                 }
                 // Check if HTTP request with Content-Length is already complete
                 if let Some(body) = extract_http_body(&buf) {
@@ -247,6 +308,120 @@ fn handle_connection(mut stream: std::net::TcpStream) {
         broadcast(ev);
     }
     let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+}
+
+/// `%XX` and `+` decoded.
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                Some(v) => { out.push(v); i += 2; }
+                None => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What `parcel ls` and `parcel read` get for a request to `target` (path and query): status and text.
+fn answer(target: &str) -> (u16, String) {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let q: std::collections::HashMap<String, String> = query.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (url_decode(k), url_decode(v))).collect();
+    let arg = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
+    if READ_TOKEN.get().is_none_or(|t| t != arg("token")) { return (403, "Parcel didn't recognise this terminal. Run it in a terminal Parcel opened.\n".into()); }
+    let Ok(list) = TERMINALS.lock() else { return (404, "Parcel is busy; try again.\n".into()) };
+    match path {
+        "/terminals" => (200, list_text(list.iter(), arg("self"))),
+        "/read" => match pick(&list, arg("who"), Path::new(arg("cwd")), arg("self")).cloned() {
+            Ok(t) => {
+                // The list is let go before reading: a long conversation log must not hold up hooks or the UI.
+                drop(list);
+                let lines = arg("lines").parse::<usize>().unwrap_or(60).clamp(1, 5000);
+                (200, read_text(&t, lines, arg("reply") == "1"))
+            }
+            Err(e) => (404, e),
+        },
+        _ => (404, "Unknown request.\n".into()),
+    }
+}
+
+/// One line per terminal: id, agent, state, folder, name; the one asking marked.
+fn list_text<'a>(list: impl IntoIterator<Item = &'a TermInfo>, me: &str) -> String {
+    let list: Vec<&TermInfo> = list.into_iter().collect();
+    if list.is_empty() { return "No terminals are open in Parcel.\n".into(); }
+    let rows: Vec<[String; 5]> = list.iter().map(|t| [
+        format!("{}{}", t.id, if t.id == me { " (you)" } else { "" }),
+        t.agent.as_ref().map(|a| a.1.clone()).unwrap_or_else(|| "shell".into()),
+        t.state.to_string(),
+        t.cwd.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        t.title.clone(),
+    ]).collect();
+    let w: Vec<usize> = (0..4).map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0)).collect();
+    let mut out = String::new();
+    for r in rows { out.push_str(&format!("{:w0$}  {:w1$}  {:w2$}  {:w3$}  {}\n", r[0], r[1], r[2], r[3], r[4], w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3])); }
+    out.push_str("\nparcel read <id or agent> [-n lines] [--reply]\n");
+    out
+}
+
+/// Whether two folders are the same project folder or one holds the other.
+fn related(a: &Path, b: &Path) -> bool { !a.as_os_str().is_empty() && !b.as_os_str().is_empty() && (a.starts_with(b) || b.starts_with(a)) }
+
+/// The terminal `who` names: its id, or an agent ("claude", "Codex") or a word of its name, the ones in the
+/// asker's folder first. Empty: the only other agent in that folder. Never the asker itself.
+fn pick<'a>(list: &'a [TermInfo], who: &str, cwd: &Path, me: &str) -> Result<&'a TermInfo, String> {
+    let others: Vec<&TermInfo> = list.iter().filter(|t| t.id != me).collect();
+    if let Some(t) = others.iter().find(|t| t.id == who) { return Ok(t); }
+    let w = who.trim().to_lowercase();
+    let mut found: Vec<&TermInfo> = others.into_iter().filter(|t| {
+        if w.is_empty() { return t.agent.is_some(); }
+        t.agent.as_ref().is_some_and(|(cmd, name)| cmd.to_lowercase() == w || name.to_lowercase() == w || name.to_lowercase().starts_with(&w))
+            || t.title.to_lowercase().contains(&w)
+    }).collect();
+    let near: Vec<&TermInfo> = found.iter().copied().filter(|t| related(&t.cwd, cwd)).collect();
+    if !near.is_empty() { found = near; }
+    match found.len() {
+        1 => Ok(found[0]),
+        0 if w.is_empty() => Err(format!("No other agent is open here. Terminals:\n\n{}", list_text(list.iter(), me))),
+        0 => Err(format!("No terminal matches \"{who}\". Terminals:\n\n{}", list_text(list.iter(), me))),
+        _ => Err(format!("More than one terminal matches; name one by its id:\n\n{}", list_text(found, me))),
+    }
+}
+
+/// A terminal's text: its agent's last reply (`reply`, when its conversation can be read), else its last
+/// `lines` lines, under a line saying whose they are.
+fn read_text(t: &TermInfo, lines: usize, reply: bool) -> String {
+    let who = t.agent.as_ref().map(|a| a.1.clone()).unwrap_or_else(|| "Terminal".into());
+    if reply {
+        if let Some(text) = t.session.as_deref().and_then(last_turn_reply) {
+            return format!("# {who} ({}), {} · last reply\n\n{}\n", t.id, t.state, text.trim_end());
+        }
+    }
+    let body = (t.screen)(lines).join("\n");
+    format!("# {who} ({}), {} · last {} lines\n\n{}\n", t.id, t.state, lines, body.trim_end())
+}
+
+/// Whether an agent tells Parcel when its turn ends (a Stop hook): Claude Code and Codex. Others only stop
+/// drawing.
+pub fn reports_turns(agent: &str) -> bool { matches!(crate::resume::base(agent).as_str(), "claude" | "codex") }
+
+/// What an agent said after the last thing it was asked, from its own log; None when that can't be read.
+pub fn last_turn_reply(session: &str) -> Option<String> {
+    let msgs = crate::transcript::chat(session, 60)?;
+    let start = msgs.iter().rposition(|m| m.role == "user").map(|i| i + 1).unwrap_or(0);
+    let said: Vec<&str> = msgs[start..].iter().filter(|m| m.role == "assistant").map(|m| m.text.trim()).filter(|t| !t.is_empty()).collect();
+    (!said.is_empty()).then(|| said.join("\n\n"))
+}
+
+/// What the agent was last asked, from its own log.
+pub fn last_turn_prompt(session: &str) -> Option<String> {
+    let msgs = crate::transcript::chat(session, 60)?;
+    msgs.iter().rev().find(|m| m.role == "user").map(|m| m.text.trim().to_string()).filter(|t| !t.is_empty())
 }
 
 fn extract_http_body(buf: &[u8]) -> Option<&str> {
@@ -352,6 +527,7 @@ fn write_runtime_files(root: &Path) -> std::io::Result<()> {
     write_file_mode(&hooks_dir.join("claude-settings.json"), CLAUDE_SETTINGS_JSON, false)?;
     // Codex reads hooks from its own folder only: Parcel's are merged into ~/.codex/hooks.json (the user's own
     // entries kept), and do nothing outside a Parcel terminal.
+    #[cfg(not(test))]
     let _ = install_codex_hooks();
 
     write_file_mode(&bin_dir.join("parcel"), PARCEL_CLI_SCRIPT, true)?;
@@ -683,7 +859,34 @@ resolve_path() {
   fi
 }
 
+# Asks Parcel about its terminals (`parcel ls`, `parcel read`): read-only, with this terminal's token.
+parcel_get() {
+  local path="$1"; shift
+  local port="${PARCEL_HOOK_PORT:-}" token="${PARCEL_HOOK_TOKEN:-}" who="" lines="" reply=""
+  [ -n "$port" ] || { [ -f "$HOME/.parcel/hook-port" ] && IFS= read -r port < "$HOME/.parcel/hook-port"; } || true
+  [ -n "$token" ] || { [ -r "$HOME/.parcel/hook-token" ] && IFS= read -r token < "$HOME/.parcel/hook-token"; } || true
+  if [ -z "$port" ]; then echo "Parcel isn't running." >&2; exit 1; fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--lines) lines="${2:-}"; shift 2 || shift ;;
+      -n*) lines="${1#-n}"; shift ;;
+      --lines=*) lines="${1#--lines=}"; shift ;;
+      -r|--reply) reply=1; shift ;;
+      *) who="$1"; shift ;;
+    esac
+  done
+  curl -sS --fail-with-body -G "http://127.0.0.1:${port}/${path}" \
+    --data-urlencode "token=${token}" --data-urlencode "who=${who}" --data-urlencode "lines=${lines}" \
+    --data-urlencode "reply=${reply}" --data-urlencode "cwd=${PWD}" --data-urlencode "self=${PARCEL_TERMINAL_ID:-}"
+}
+
 case "$CMD" in
+  ls|list|terminals)
+    parcel_get terminals
+    ;;
+  read)
+    parcel_get read "$@"
+    ;;
   open|edit)
     if [ -z "${1:-}" ]; then
       echo "Usage: parcel open <file-or-folder>" >&2
@@ -756,6 +959,11 @@ Parcel CLI — Terminal integration commands:
   parcel refresh            Refresh Parcel's file tree and Git status
   parcel bypass [on|off]    Toggle or inspect CLI permission bypass mode
   parcel toast <message>    Show a notification toast inside Parcel
+  parcel ls                 List Parcel's terminals and the agents in them
+  parcel read [who] [-n N]  Print another terminal's last N lines (default 60); who is an
+                            id from `parcel ls`, an agent (claude, codex, agy) or a word of
+                            its tab's name; empty: the other agent in this folder
+  parcel read who --reply   Print that agent's last reply, from its own conversation log
   parcel status             Show active terminal hook state
 EOF
     ;;
@@ -869,6 +1077,10 @@ if [ "$_parcel_bypass" = "1" ] && [ "$_parcel_non_interactive" = "0" ]; then
   if [ "$_has_perm" = "0" ]; then
     if [ "$#" -eq 0 ]; then
       _parcel_extra_args+=("chat" "--trust-all-tools")
+    elif [ "$1" = "chat" ]; then
+      # A flag of `chat`'s: after the subcommand, not before it.
+      shift
+      set -- chat --trust-all-tools "$@"
     else
       _parcel_extra_args+=("--trust-all-tools")
     fi
@@ -987,6 +1199,49 @@ exit $?
 mod tests {
     use super::*;
 
+    fn term(id: &str, agent: Option<(&str, &str)>, cwd: &str, title: &str) -> TermInfo {
+        let text = format!("screen of {id}");
+        TermInfo { id: id.into(), title: title.into(), agent: agent.map(|(a, b)| (a.into(), b.into())), cwd: PathBuf::from(cwd), state: "idle", session: None,
+            screen: std::sync::Arc::new(move |_| vec![text.clone()]) }
+    }
+
+    #[test]
+    fn url_decoding() {
+        assert_eq!(url_decode("a%20b+c%2Fd"), "a b c/d");
+        assert_eq!(url_decode("100%"), "100%");
+        assert_eq!(url_decode("%e2%9c%93"), "✓");
+    }
+
+    #[test]
+    fn read_picks_the_other_agent_in_the_same_folder() {
+        let list = vec![
+            term("term-1", Some(("claude", "Claude Code")), "/p/app", "CSV import"),
+            term("term-2", Some(("codex", "Codex")), "/p/app", "Second opinion"),
+            term("term-3", Some(("claude", "Claude Code")), "/p/other", "Docs"),
+            term("term-4", None, "/p/app", "Terminal"),
+        ];
+        let at = Path::new("/p/app");
+        // Empty: the one other agent here, never the asker.
+        assert_eq!(pick(&list, "", at, "term-2").unwrap().id, "term-1");
+        // By agent: this folder's first.
+        assert_eq!(pick(&list, "claude", at, "term-2").unwrap().id, "term-1");
+        assert_eq!(pick(&list, "Codex", at, "term-1").unwrap().id, "term-2");
+        // By id, anywhere; by a word of the tab's name.
+        assert_eq!(pick(&list, "term-3", at, "term-2").unwrap().id, "term-3");
+        assert_eq!(pick(&list, "docs", at, "term-2").unwrap().id, "term-3");
+        assert!(pick(&list, "nothing", at, "term-2").is_err());
+        assert!(pick(&list, "term-2", at, "term-2").is_err());
+    }
+
+    #[test]
+    fn reading_needs_the_token() {
+        // Another test may have started the server (and set the token) first: use whichever token there is.
+        let token = READ_TOKEN.get_or_init(|| "secret".into()).clone();
+        assert_eq!(answer("/terminals?token=wrong").0, 403);
+        assert_eq!(answer("/terminals").0, 403);
+        assert_eq!(answer(&format!("/terminals?token={token}")).0, 200);
+    }
+
     #[test]
     fn says_what_the_agent_asks() {
         let q = parse_event(r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[
@@ -1048,6 +1303,7 @@ mod tests {
             .args(["--parcel-event", "shell_start", "cargo check"])
             .env("PARCEL_HOOK_PORT", port.to_string())
             .env("PARCEL_TERMINAL_ID", "term-e2e")
+            .env("PARCEL_RUNTIME_ROOT", &root)
             .current_dir("/tmp")
             .status()
             .expect("run notify.sh");

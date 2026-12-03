@@ -5,6 +5,7 @@ mod usage_view;
 mod goals;
 mod cleanup_view;
 mod notes_view;
+mod review;
 mod reorder;
 mod graph;
 mod graph_view;
@@ -440,6 +441,12 @@ pub struct Workspace {
     /// When a prompt was last typed in an agent tab (ms): from its hooks, and for tabs brought back at launch
     /// from the conversation's log. "Used" for the activity list, beside being brought to the front.
     pub(crate) tab_talk: HashMap<u64, u128>,
+    /// Second opinions under way or done (see `review`).
+    pub(crate) reviews: Vec<review::Review>,
+    /// Terminals whose agent has finished a turn since it started: they can be reviewed.
+    pub(crate) turned: HashSet<String>,
+    /// The Second opinion list: the agent's tab it was opened on, and where.
+    pub(crate) review_menu: Option<(u64, Point<Pixels>)>,
     /// Rounds of looking for the conversations of agents that never say which one they are in (see `find_agent_sessions`).
     session_rounds: u32,
     /// Folders dragged from Finder over the sidebar: dropped, they become projects.
@@ -859,6 +866,9 @@ impl Workspace {
             reveal_sidebar: std::cell::Cell::new(None),
             tab_used: HashMap::new(),
             tab_talk: HashMap::new(),
+            reviews: Vec::new(),
+            turned: HashSet::new(),
+            review_menu: None,
             session_rounds: 0,
             sidebar_drop: None,
             files_scroll: UniformListScrollHandle::new(),
@@ -1359,6 +1369,7 @@ impl Workspace {
                 self.terminal = Some(view.clone());
                 self.terminal_open = true;
                 view.update(cx, |t, cx| t.focus(window, cx));
+                self.sync_terminals(cx);
             }
             Err(e) => { if self.bottom_terms.is_empty() { self.terminal_open = false; } crate::ui::toast(format!("Could not start terminal: {e}"), cx); }
         }
@@ -2339,6 +2350,7 @@ impl Workspace {
                 if self.closed_tabs.len() > 30 { self.closed_tabs.remove(0); }
             }
             let tab = self.tabs.remove(pos);
+            self.forget_reviews(id);
             if let TabKind::Remote(RemoteTab { session: Some(s), .. }) = tab.kind { cx.background_spawn(remote::run(async move { s.close().await; Ok(()) })).detach(); }
             // The next tab comes from the ones this project shows, not from other projects' tabs.
             if self.active_tab == Some(id) {
@@ -2347,6 +2359,7 @@ impl Workspace {
                 self.active_tab = visible.get(vpos.min(visible.len().saturating_sub(1))).copied();
             }
         }
+        self.sync_terminals(cx);
         cx.notify();
     }
 
@@ -3464,12 +3477,15 @@ impl Workspace {
     /// Gives each terminal the conversation found for it, unless it moved on while the folder was being read
     /// (the agent started again, or said which conversation it is in).
     fn apply_session_looks(&mut self, found: Vec<(SessionLook, Option<String>)>, cx: &mut Context<Self>) {
+        let mut any = false;
         for (look, id) in found {
             let (Some(id), Some(view)) = (id, look.view.upgrade()) else { continue };
             view.update(cx, |t, cx| {
-                if t.agent_session.is_none() && t.agent_started == look.since { t.agent_session = Some(id); cx.notify(); }
+                if t.agent_session.is_none() && t.agent_started == look.since { t.agent_session = Some(id); any = true; cx.notify(); }
             });
         }
+        // `parcel read --reply` reads the conversation it now knows.
+        if any { self.sync_terminals(cx); }
     }
 
     /// Looks, in the background, for the conversation of every agent tab whose CLI never says which one it is, so the
@@ -3498,9 +3514,17 @@ impl Workspace {
         if self.secondary { return; }
         let mut tabs = vec![];
         let mut active = None;
+        let mut place: HashMap<u64, usize> = HashMap::new();
         for t in &self.tabs {
             let saved = self.saved_tab(t, cx);
-            if let Some(s) = saved { if self.active_tab == Some(t.id) { active = Some(tabs.len()); } tabs.push(s); }
+            if let Some(s) = saved { if self.active_tab == Some(t.id) { active = Some(tabs.len()); } place.insert(t.id, tabs.len()); tabs.push(s); }
+        }
+        // A second opinion stays linked to the agent it reviewed.
+        for r in &self.reviews {
+            if let (Some(&from), Some(&of)) = (place.get(&r.reviewer), place.get(&r.source)) {
+                tabs[from].review_of = Some(of);
+                tabs[from].review_sent = r.state == review::ReviewState::Sent;
+            }
         }
         let bottom_tabs = self.bottom_terms.iter().map(|t| t.read(cx)).filter(|t| !t.exited).map(|t| saved_terminal(t, None, None)).collect();
         self.state.session = crate::store::Session { tabs, active, welcome: self.welcome_open, bottom: vec![], bottom_tabs, bottom_open: self.terminal_open };
@@ -3539,12 +3563,20 @@ impl Workspace {
         self.session_restored = true;
         let mut plans = plans.into_iter();
         let mut active = None;
+        let mut made: HashMap<usize, u64> = HashMap::new();
         for (i, t) in session.tabs.iter().enumerate() {
             let plan = plans.next().flatten();
             let before = self.tabs.len();
             self.restore_tab(t, plan, window, cx);
+            if self.tabs.len() > before { if let Some(tab) = self.tabs.last() { made.insert(i, tab.id); } }
             if self.tabs.len() > before { if let (Some(k), Some(tab)) = (&t.project, self.tabs.last()) { self.tab_homes.borrow_mut().insert(tab.id, k.clone()); } }
             if session.active == Some(i) && self.tabs.len() > before { active = self.tabs.last().map(|t| t.id); }
+        }
+        for (i, t) in session.tabs.iter().enumerate() {
+            if let (Some(&reviewer), Some(&source)) = (made.get(&i), t.review_of.and_then(|of| made.get(&of))) {
+                let state = if t.review_sent { review::ReviewState::Sent } else { review::ReviewState::Ready };
+                self.reviews.push(review::Review { source, reviewer, state, pending: None, seen_busy: std::cell::Cell::new(true) });
+            }
         }
         for t in &bottom {
             let plan = plans.next().flatten();
@@ -3559,6 +3591,7 @@ impl Workspace {
             }
         }
         self.terminal_open = session.bottom_open && !self.bottom_terms.is_empty();
+        self.sync_terminals(cx);
         self.scan_tab_talk(cx);
         if let Some(id) = active { self.activate_tab(id, cx); }
         cx.notify();
@@ -3587,11 +3620,19 @@ impl Workspace {
         };
         let view = cx.new(|cx| { let mut terminal = TerminalView::new(spawned, font, size, cx); terminal.local_files = agent.as_deref() != Some("ssh"); terminal.agent = agent.as_deref().is_some_and(|a| a != "ssh"); terminal });
         cx.subscribe(&view, |_, _, _: &terminal::TerminalReady, cx| cx.notify()).detach();
+        // An agent with no Stop hook: its screen going quiet is its turn ending.
+        cx.subscribe_in(&view, window, |ws, view, _: &terminal::TurnQuiet, window, cx| {
+            let (id, agent) = { let v = view.read(cx); (v.id.clone(), v.active_agent.clone()) };
+            if agent.as_deref().is_some_and(|a| !crate::hooks::reports_turns(a)) { ws.review_turn_ended(&id, window, cx); }
+            // `parcel ls` shows it idle now.
+            ws.sync_terminals(cx);
+        }).detach();
         let id = self.next_id; self.next_id += 1;
         self.touch(Some(cwd));
         self.tabs.push(Tab { id, kind: TabKind::Terminal { view: view.clone(), title, agent } });
         self.active_tab = Some(id); self.reveal_tab.set(true); self.settings_page = None;
         view.update(cx, |v, cx| v.focus(window, cx));
+        self.sync_terminals(cx);
         cx.notify();
         Some(view)
     }
@@ -3809,6 +3850,8 @@ impl Workspace {
                 "Stop" | "shell_end" | "session_end" => { self.notes.started.remove(&ev.terminal_id); }
                 _ => {}
             }
+            // An agent finished a turn: a second opinion it gave is ready, one waiting for it goes in.
+            if ev.event == "Stop" { self.review_turn_ended(&ev.terminal_id, window, cx); }
             // An agent finished a turn in this project: work out the next step right away.
             if ev.event == "Stop" {
                 let cwd = ev.cwd.as_deref().map(PathBuf::from).unwrap_or_else(|| view.read(cx).cwd.clone());
@@ -3824,8 +3867,9 @@ impl Workspace {
                 }
                 match ev.event.as_str() {
                     "agent_start" => {
-                        // Interactive CLI agent TUI has launched and is waiting at its prompt (not actively busy).
-                        term.busy = false;
+                        // Interactive CLI agent TUI has launched: waiting at its prompt, or working on the one it
+                        // was started with.
+                        term.agent_came_up();
                         term.needs_attention = false;
                         term.ask = None;
                         term.last_command_exit = None;
@@ -3916,6 +3960,7 @@ impl Workspace {
             });
         }
         self.follow_active_tab(cx);
+        self.sync_terminals(cx);
         if should_refresh {
             self.reload_open_trees(cx);
         }

@@ -20,7 +20,9 @@ Write it, merge it, ship it. Parcel is one native home for your projects: the se
 - **History** with pushed / unpushed filters, a commit graph, undo of a commit or of one commit's change to one file, and worktrees under each project.
 
 **Agents**
-- Terminals for Claude Code, Codex, Gemini, OpenCode, Copilot, Cursor, Droid, Qwen Code, Kimi, Grok, Antigravity and Kiro in tabs. A tab picks its conversation up where it was left.
+- Terminals for Claude Code, Codex, OpenCode, Copilot, Cursor, Droid, Qwen Code, Kimi, Grok, Antigravity and Kiro in tabs. A tab picks its conversation up where it was left.
+- **Second opinion.** When an agent finishes, one click hands its work to a different agent: Codex reviews what Claude Code just did (or Antigravity reviews Codex, any pair you have installed). The reviewer starts beside it with what was asked, what the agent said and which files changed, reads the diff and doesn't edit (Codex runs in a read-only sandbox). When the review is in, **Send to Claude Code** gives it back to the first agent to check and fix, at once or as soon as it is free. You decide every hop, so agents never talk themselves into a loop.
+- **Agents can read each other.** In any Parcel terminal, `parcel ls` lists the terminals and the agents in them, and `parcel read codex --reply` prints another agent's last reply (or `parcel read term-3 -n 80`, its screen). Read-only: it reads Parcel's own terminals and nothing else, and answers only your user account (the read token is a file only you can read).
 - Status at a glance (working, waiting for you, idle), notifications that don't flood, and spend per project and worktree worked out from the agents' own logs.
 - A phone companion through **your own relay** ([`relay/`](relay/README.md), set up on a server of yours), end-to-end encrypted: the key lives on your computer and phone only.
 

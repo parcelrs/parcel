@@ -24,15 +24,22 @@ const DRAFT_TASK: &str = "Read this repository and the goal in .parcel/goal.md. 
 pub(super) fn with_prompt(mut tool: crate::agents::CliTool, prompt: &str) -> crate::agents::CliTool {
     let bin = Path::new(&tool.command).file_name().and_then(|s| s.to_str()).unwrap_or(&tool.command).trim_end_matches(".exe").to_ascii_lowercase();
     match bin.as_str() {
-        "qwen" | "copilot" => tool.args.extend(["-i".into(), prompt.into()]),
+        "qwen" | "copilot" | "agy" | "antigravity" => tool.args.extend(["-i".into(), prompt.into()]),
         "opencode" => tool.args.extend(["--prompt".into(), prompt.into()]),
         "kiro-cli" | "kiro" => {
             if !tool.args.iter().any(|a| a == "chat") { tool.args.insert(0, "chat".into()); }
-            tool.args.push(prompt.into());
+            push_positional(&mut tool.args, prompt);
         }
-        _ => tool.args.push(prompt.into()),
+        _ => push_positional(&mut tool.args, prompt),
     }
     tool
+}
+
+/// A prompt as the last argument. One that starts with "-" (a to-do written as a bullet) comes after "--", or
+/// the CLI would read it as an option and refuse to start. The flags are all in by then (bypass first).
+fn push_positional(args: &mut Vec<String>, prompt: &str) {
+    if prompt.starts_with('-') { args.push("--".into()); }
+    args.push(prompt.into());
 }
 
 /// The row's background with `top` laid over it, as one solid color (for hover actions fading into a row).
@@ -507,5 +514,23 @@ impl Workspace {
             .child(steps)
             .child(v_flex().w(px(300.)).flex_shrink_0().gap_4().child(checks).child(budget).child(later).child(buttons))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_prompt;
+    use crate::agents::CliTool;
+
+    fn tool(command: &str) -> CliTool { CliTool { key: command.into(), name: command.into(), command: command.into(), args: vec![] } }
+
+    #[test]
+    fn prompt_goes_where_each_agent_reads_it() {
+        // Antigravity ignores a bare argument: it reads a prompt only after -i / -p or from stdin.
+        assert_eq!(with_prompt(tool("/Users/x/.parcel/bin/agy"), "hi").args, ["-i", "hi"]);
+        assert_eq!(with_prompt(tool("opencode"), "hi").args, ["--prompt", "hi"]);
+        assert_eq!(with_prompt(tool("claude"), "hi").args, ["hi"]);
+        assert_eq!(with_prompt(tool("codex"), "- fix the build").args, ["--", "- fix the build"]);
+        assert_eq!(with_prompt(tool("kiro-cli"), "-x").args, ["chat", "--", "-x"]);
     }
 }
