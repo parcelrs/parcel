@@ -205,6 +205,8 @@ pub struct SavedTab { pub kind: String, pub cwd: Option<PathBuf>, pub agent: Opt
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub chat: bool,
     /// The user named the tab: its name stays, instead of the title the agent gives its session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub renamed: bool,
+    /// The agent was waiting for the person when this was saved: the tab comes back waiting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub waiting: bool,
     /// The project the tab belonged to, so it stays in that project's row when its folder is gone (a worktree
     /// deleted under a running agent) and comes back there.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub project: Option<String>,

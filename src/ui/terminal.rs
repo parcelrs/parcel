@@ -109,8 +109,14 @@ pub struct TerminalView {
     /// works, the chat's composer, the phone) or stopped its turn (Esc, ^C), not an answer to a question it
     /// asked: a second opinion going back and forth by itself stops for them.
     pub typed_at: Option<Instant>,
-    /// True when an agent hook signals it is waiting for user approval or input.
+    /// True when an agent hook signals it is waiting for user approval or input. Looking at the tab clears it
+    /// (the badge, the tab's colour and the notification are for what is not seen yet).
     pub needs_attention: bool,
+    /// The agent is waiting for the person (an approval, a question, its prompt) until they answer or it goes on by
+    /// itself. Unlike `needs_attention`, looking at the tab doesn't end it: the lists of waiting sessions keep it.
+    pub awaiting: bool,
+    /// The tab came back waiting, as it was when Parcel closed: the agent starting up again doesn't end the wait.
+    pub keep_waiting: bool,
     /// What the agent asks while `needs_attention` is set (its question, the approval it needs), for notifications.
     pub ask: Option<String>,
     /// Active command line reported by the shell or agent wrapper.
@@ -265,8 +271,8 @@ impl TerminalView {
                         }
                         TermEvent::TextAreaSizeRequest(format) => view.write(format(WindowSize { num_cols: view.size.cols as u16, num_lines: view.size.rows as u16, cell_width: view.cell_pixels.0, cell_height: view.cell_pixels.1 }).into_bytes()),
                         TermEvent::ClipboardStore(_, text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-                        TermEvent::ChildExit(status) => { view.exit_code = status.code(); view.exited = true; view.ready = true; view.busy = false; view.needs_attention = false; view.ask = None; view.active_command = None; view.active_agent = None; view.active_tool = None; }
-                        TermEvent::Exit => { view.exited = true; view.ready = true; view.busy = false; view.needs_attention = false; view.ask = None; view.active_command = None; view.active_agent = None; view.active_tool = None; }
+                        TermEvent::ChildExit(status) => { view.exit_code = status.code(); view.exited = true; view.ready = true; view.busy = false; view.needs_attention = false; view.awaiting = false; view.ask = None; view.active_command = None; view.active_agent = None; view.active_tool = None; }
+                        TermEvent::Exit => { view.exited = true; view.ready = true; view.busy = false; view.needs_attention = false; view.awaiting = false; view.ask = None; view.active_command = None; view.active_agent = None; view.active_tool = None; }
                         _ => {}
                     }}
                     if view.ready != was_ready { cx.emit(TerminalReady); }
@@ -291,7 +297,7 @@ impl TerminalView {
                 if alive.is_err() { break; }
             }
         }).detach();
-        Self { id, term, listener, pty, held, queued: vec![], started, focus: cx.focus_handle(), size, bounds: Rc::new(Cell::new(Bounds::default())), cwd, exited: false, font, font_size, dark: false, background: None, ready: false, agent: false, last_output: Instant::now(), busy: false, prompted: false, typed_at: None, needs_attention: false, ask: None, active_command: None, active_agent: None, agent_session: None, agent_started: None, pending_size: None, sized: false, active_tool: None, last_command_exit: None, scroll_remainder: 0., title: None, exit_code: None, local_files: true, cell_pixels: (8, 16), drop_paths: None, selecting: None, autoscroll: false, cell_px: Cell::new((8., 16.)), marked: String::new(), typing_until: Instant::now() }
+        Self { id, term, listener, pty, held, queued: vec![], started, focus: cx.focus_handle(), size, bounds: Rc::new(Cell::new(Bounds::default())), cwd, exited: false, font, font_size, dark: false, background: None, ready: false, agent: false, last_output: Instant::now(), busy: false, prompted: false, typed_at: None, needs_attention: false, awaiting: false, keep_waiting: false, ask: None, active_command: None, active_agent: None, agent_session: None, agent_started: None, pending_size: None, sized: false, active_tool: None, last_command_exit: None, scroll_remainder: 0., title: None, exit_code: None, local_files: true, cell_pixels: (8, 16), drop_paths: None, selecting: None, autoscroll: false, cell_px: Cell::new((8., 16.)), marked: String::new(), typing_until: Instant::now() }
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut App) { self.needs_attention = false; self.ask = None; self.focus.focus(window, cx); }
@@ -384,7 +390,7 @@ impl TerminalView {
         let (name, shift, control) = match key { "shift-tab" => ("tab", true, false), "ctrl-c" => ("c", false, true), k => (k, false, false) };
         let text = (name.chars().count() == 1).then_some(name);
         if let Some(seq) = key_bytes(name, text, shift, false, control, mode) { self.write(seq); }
-        self.needs_attention = false; self.ask = None;
+        self.needs_attention = false; self.awaiting = false; self.ask = None;
         self.term.lock().scroll_display(alacritty_terminal::grid::Scroll::Bottom);
     }
 
@@ -574,7 +580,7 @@ impl TerminalView {
         let interrupt = k.key == "escape" || (k.key == "c" && m.control && !m.shift);
         if self.agent && !self.needs_attention && ((k.key == "enter" && !m.alt && !m.control && !m.shift) || (interrupt && self.busy)) { self.person_took_over(); }
         if k.key == "enter" && !m.alt && !m.control && !m.shift { self.started_turn(); }
-        self.needs_attention = false; self.ask = None;
+        self.needs_attention = false; self.awaiting = false; self.ask = None;
         let mode = *self.term.lock().mode();
         // Plain text is left to the platform's text input, which delivers it through `replace_text_in_range`:
         // that way dead keys (ˆ ¨ ˜), the emoji picker, press-and-hold accents and CJK input work as in any
@@ -765,7 +771,7 @@ impl EntityInputHandler for TerminalView {
     fn replace_text_in_range(&mut self, _: Option<std::ops::Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         self.marked.clear();
         if self.exited || text.is_empty() { return; }
-        self.needs_attention = false; self.ask = None;
+        self.needs_attention = false; self.awaiting = false; self.ask = None;
         self.write(text.as_bytes().to_vec());
         let mut term = self.term.lock(); term.selection = None; term.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
         cx.notify();

@@ -3713,7 +3713,8 @@ impl Workspace {
             let (line, env, session) = match self.agent_launch(t, plan.as_ref()) { Some((_, line, env, _, session)) => (Some(line), env, session), None => (None, HashMap::new(), None) };
             let cwd = plan.as_ref().map(|p| p.cwd.clone()).filter(|c| c.is_dir() && line.is_some()).unwrap_or(cwd);
             if let Ok(spawned) = TerminalView::spawn_with(&cwd, &self.state.settings.shell, line.as_deref(), env) {
-                let view = cx.new(|cx| { let mut v = TerminalView::new(spawned, font, size, cx); v.agent_session = session; v });
+                let waiting = t.waiting;
+                let view = cx.new(|cx| { let mut v = TerminalView::new(spawned, font, size, cx); v.agent_session = session; v.awaiting = waiting; v.keep_waiting = waiting; v });
                 self.bottom_terms.push(view.clone());
                 self.terminal = Some(view);
             }
@@ -3831,6 +3832,7 @@ impl Workspace {
                         let view = self.launch_terminal_as(cwd, title, Some(command), Some(line), env, true, window, cx);
                         let Some(view) = view else { return };
                         if let Some(id) = session { view.update(cx, |v, _| v.agent_session = Some(id)); }
+                        if t.waiting { view.update(cx, |v, _| { v.awaiting = true; v.keep_waiting = true; }); }
                         if t.renamed { if let Some(id) = self.tabs.last().map(|x| x.id) { self.renamed_tabs.insert(id); } }
                         // It was shown as chat when the session was saved.
                         if t.chat {
@@ -4046,8 +4048,10 @@ impl Workspace {
                         // Interactive CLI agent TUI has launched: waiting at its prompt, or working on the one it
                         // was started with.
                         term.agent_came_up();
+                        // A tab that came back waiting stays so: its conversation still waits for the person.
                         term.needs_attention = false;
                         term.ask = None;
+                        if !std::mem::take(&mut term.keep_waiting) { term.awaiting = false; }
                         term.last_command_exit = None;
                         term.active_tool = None;
                         if !term.ready {
@@ -4068,6 +4072,7 @@ impl Workspace {
                     "shell_start" | "UserPromptSubmit" => {
                         term.busy = true;
                         term.needs_attention = false;
+                        term.awaiting = false;
                         term.ask = None;
                         term.last_command_exit = None;
                         if let Some(cmd) = ev.command.clone() {
@@ -4078,25 +4083,30 @@ impl Workspace {
                         // A question for the person: the agent waits for them, not working.
                         term.busy = false;
                         term.needs_attention = true;
+                        term.awaiting = true;
                         term.ask = ask.clone();
                         term.active_tool = None;
                     }
                     "PreToolUse" | "ToolActivity" => {
                         term.busy = true;
                         term.needs_attention = false;
+                        term.awaiting = false;
                         term.ask = None;
                         if let Some(tool) = ev.tool_name.clone() {
                             term.active_tool = Some(tool);
                         }
                     }
                     "PostToolUse" => {
+                        // The tool ran: what it waited for (an approval, an answer) is given.
                         term.busy = true;
+                        term.awaiting = false;
                         term.active_tool = None;
                         should_refresh = true;
                     }
                     "PermissionRequest" => {
                         term.busy = false;
                         term.needs_attention = true;
+                        term.awaiting = true;
                         term.ask = ask.clone();
                     }
                     "Notification" | "notification" => {
@@ -4109,14 +4119,17 @@ impl Workspace {
                             if !term.needs_attention || term.ask.is_none() { term.ask = ask.clone(); }
                             term.busy = false;
                             term.needs_attention = true;
+                            term.awaiting = true;
                         }
                     }
                     "Stop" => {
                         term.busy = false;
+                        term.awaiting = false;
                         term.active_tool = None;
                         should_refresh = true;
                     }
                     "session_end" | "shell_end" | "cwd_sync" => {
+                        if ev.event != "cwd_sync" { term.awaiting = false; }
                         term.busy = false;
                         term.active_agent = None;
                         term.active_command = None;
@@ -4128,6 +4141,7 @@ impl Workspace {
                     }
                     "Interrupt" | "interrupt" | "StopCancelled" | "stop_cancelled" => {
                         term.busy = false;
+                        term.awaiting = false;
                         term.active_tool = None;
                     }
                     _ => {}
@@ -5270,7 +5284,8 @@ fn saved_agent(t: &crate::store::SavedTab) -> Option<&str> {
 fn saved_terminal(r: &TerminalView, agent: Option<String>, name: Option<String>) -> crate::store::SavedTab {
     let agent = agent.or_else(|| r.agent_session.as_ref().and(r.active_agent.clone()));
     let session = r.agent_session.clone().filter(|_| agent.is_some());
-    crate::store::SavedTab { kind: "terminal".into(), cwd: Some(r.cwd.clone()), agent, session, name, ..Default::default() }
+    let waiting = (r.needs_attention || r.awaiting) && agent.is_some();
+    crate::store::SavedTab { kind: "terminal".into(), cwd: Some(r.cwd.clone()), agent, session, name, waiting, ..Default::default() }
 }
 
 fn language_for(name: &str) -> &'static str {
@@ -5626,7 +5641,7 @@ impl Workspace {
             let TabKind::Terminal { view, agent, title } = &tab.kind else { continue };
             let r = view.read(cx);
             if r.exited { continue; }
-            let state = if r.needs_attention { 1 } else if r.busy || r.active_tool.is_some() { 0 } else { 2 };
+            let state = if r.needs_attention || r.awaiting { 1 } else if r.busy || r.active_tool.is_some() { 0 } else { 2 };
             // Agents put their session summary in the terminal title ("✳ Fix login flow").
             let clean = |t: &str| t.trim_start_matches(|c: char| !c.is_alphanumeric()).trim().to_string();
             // As the tab reads: a name the user gave it, else the agent's session title, else the tab's own
@@ -5650,7 +5665,7 @@ impl Workspace {
             if self.running_cmds.values().any(|w| w.upgrade().as_ref() == Some(view)) { continue; }
             let r = view.read(cx);
             if r.exited || (r.active_agent.is_none() && !r.busy) { continue; }
-            let state = if r.needs_attention { 1 } else if r.busy || r.active_tool.is_some() { 0 } else { 2 };
+            let state = if r.needs_attention || r.awaiting { 1 } else if r.busy || r.active_tool.is_some() { 0 } else { 2 };
             let project = project_of(&r.cwd);
             let text = r.title.clone().filter(|t| !t.is_empty()).or_else(|| r.active_command.clone()).unwrap_or_else(|| "Terminal".into());
             out.push(Activity { state, tab: None, project: project.map(|p| p.key.clone()), branch: worktree_label(project, &r.cwd),
