@@ -2389,12 +2389,22 @@ impl Workspace {
                     .or_else(|| view.read(cx).active_agent.clone()),
                 _ => None,
             };
+            // Resting on an agent's tab says which session it is: the name other sessions list it under, and its id.
+            let session_tip = match (&tab.kind, &agent_icon) { (TabKind::Terminal { view, .. }, Some(agent)) => Some((view.clone(), agent.clone())), _ => None };
             // Agent icons can be turned off (the tab menu): the name gets the room, a dot still says busy or waiting.
             let bare = agent_icon.is_some() && home_avatar.is_none() && !self.state.settings.tab_agent_icons;
             // A tab making way (or the one in hand) glides from its old place; the one in hand is shaded.
             let (glide, lifted) = if self.reorder_drag.is_some() { (self.slide(&id.to_string()), self.is_dragged(&id.to_string())) } else { (0., false) };
             tabs = tabs.child(
                 super::reorder::tab_draggable(h_flex().id(("tab", id as usize)), super::reorder::DragKind::Tab(id), tab_label.clone(), cx.entity().downgrade()).group("tab").relative().left(px(glide)).flex_shrink_0().h_full().px(px(padding)).gap_1p5().max_w(px(170.)).cursor_pointer()
+                    .map(|d| match session_tip {
+                        Some((view, agent)) => tip_lazy(d, move |cx| {
+                            let id = view.read(cx).agent_session.clone()?;
+                            let short: String = id.chars().take(8).collect();
+                            Some(match crate::resume::session_name(&agent, &id) { Some(name) => format!("{name} · {short}"), None => format!("Session {short}") })
+                        }),
+                        None => d,
+                    })
                     .when(lifted, |d| d.bg(p.hover).rounded(px(6.)))
                     .when(bare && (attention || busy), |d| d.child(div().flex_shrink_0().size(px(6.)).rounded_full().bg(if attention { p.warning } else { p.accent })))
                     .when(!bare, |d| d.child(div().relative().size(px(16.)).flex().items_center().justify_center()
@@ -4632,6 +4642,20 @@ fn tip_with(el: Stateful<Div>, text: SharedString, side: bool) -> Stateful<Div> 
         .tooltip_show_delay(std::time::Duration::from_millis(300))
 }
 
+/// A tooltip whose text is worked out when it is shown (the pointer has rested), not on every frame: for text that
+/// takes a look at the disk. `text` answers None when there is nothing to say yet, and nothing shows.
+fn tip_lazy(el: Stateful<Div>, text: impl Fn(&App) -> Option<String> + 'static) -> Stateful<Div> {
+    if POPUP_OPEN.load(std::sync::atomic::Ordering::Relaxed) { return el; }
+    let anchor = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+    let seen = anchor.clone();
+    el.child(canvas(move |b, _, _| seen.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+        .tooltip(move |w, cx| match text(cx) {
+            Some(t) => tip_view(t.into(), anchor.get(), false, w, cx),
+            None => cx.new(|_| Empty).into(),
+        })
+        .tooltip_show_delay(std::time::Duration::from_millis(300))
+}
+
 /// A small tooltip bubble. GPUI lays the tooltip out at the pointer's bottom-right corner; this view has no
 /// size there and draws its bubble where it belongs: under its control (or the pointer), kept inside the window.
 struct Tip { title: String, keys: String, mouse: Point<Pixels>, viewport: Size<Pixels>, anchor: Option<Bounds<Pixels>>, side: bool }
@@ -5038,7 +5062,12 @@ impl Workspace {
         // What the tab shows now: the agent's own session title, unless the user named it.
         let shown = (agent.is_some() && !self.renamed_tabs.contains(&id)).then(|| view.read(cx).title.as_deref().map(|t| t.trim_start_matches(|c: char| !c.is_alphanumeric()).trim().to_string())).flatten().filter(|t| !t.is_empty());
         let current = shown.unwrap_or_else(|| title.clone());
-        dialogs::prompt(self, "Rename tab", "The name shown on the tab. Leave it empty to show the agent's own title again.".into(), current, "Rename", move |ws, name, cx| {
+        // An agent's session: the name other sessions list it under and its id, to read and copy, not to change.
+        let facts = match (view.read(cx).agent_session.clone(), agent.clone().or_else(|| view.read(cx).active_agent.clone())) {
+            (Some(session), Some(agent)) => crate::resume::session_name(&agent, &session).map(|n| ("Session", n)).into_iter().chain([("Id", session)]).collect(),
+            _ => vec![],
+        };
+        dialogs::prompt_with(self, "Rename tab", "The name shown on the tab. Leave it empty to show the agent's own title again.".into(), facts, current, "Rename", move |ws, name, cx| {
             let name = name.trim().to_string();
             if name.is_empty() {
                 ws.renamed_tabs.remove(&id);

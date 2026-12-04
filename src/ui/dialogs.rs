@@ -142,6 +142,13 @@ pub fn new_workspace(ws: &mut Workspace, window: &mut Window, cx: &mut Context<W
 
 /// One-line text prompt (new folder, rename).
 pub fn prompt(ws: &mut Workspace, title: &'static str, message: String, initial: String, button: &'static str, on_ok: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + 'static, window: &mut Window, cx: &mut Context<Workspace>) {
+    prompt_with(ws, title, message, vec![], initial, button, on_ok, window, cx);
+}
+
+/// `prompt` with facts under the field that can't be changed, as (label, value) rows: what it is about (a tab's
+/// session id), each with a button that copies the value. At most two rows.
+#[allow(clippy::too_many_arguments)]
+pub fn prompt_with(ws: &mut Workspace, title: &'static str, message: String, facts: Vec<(&'static str, String)>, initial: String, button: &'static str, on_ok: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + 'static, window: &mut Window, cx: &mut Context<Workspace>) {
     let _ = ws;
     let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
     let this = cx.entity().downgrade();
@@ -162,7 +169,15 @@ pub fn prompt(ws: &mut Workspace, title: &'static str, message: String, initial:
         dialog.title(metrics::heading(title)).size(px(420.))
             .child(v_flex().gap_2().text_size(px(metrics::body()))
                 .when(!message.is_empty(), |d| d.child(div().text_color(p.muted).child(message.clone())))
-                .child(Input::new(&input).small()))
+                .child(Input::new(&input).small())
+                // Read-only: shown, never edited.
+                .when(!facts.is_empty(), |d| d.child(v_flex().gap_1().mt_1().children(facts.iter().take(2).enumerate().map(|(i, (label, value))| {
+                    let copy = value.clone();
+                    h_flex().gap_2().items_center().text_size(px(metrics::small()))
+                        .child(div().w(px(56.)).flex_shrink_0().text_color(p.faint).child(*label))
+                        .child(div().flex_1().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).text_color(p.muted).child(value.clone()))
+                        .child(super::view::tip_button(["fact-copy-0", "fact-copy-1"][i], IconName::Copy, "Copy", &p, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
+                })))))
             .footer(h_flex().w_full().justify_end().gap_2()
                 .child(metrics::button("ok").cursor_pointer().primary().label(button).on_click(move |_, w, cx| submit(w, cx))))
     });

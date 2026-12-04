@@ -42,6 +42,26 @@ fn claude_project(cwd: &Path) -> String {
     cwd.to_string_lossy().chars().flat_map(|c| if c.is_ascii_alphanumeric() { vec![c] } else { vec!['-'; c.len_utf16()] }).collect()
 }
 
+/// The name Claude Code lists a running session under (other sessions' lists, `/resume`): the one the person gave it,
+/// else its folder and two letters. None for other agents, and for a session not running now.
+pub fn session_name(agent: &str, id: &str) -> Option<String> {
+    if base(agent) != "claude" { return None; }
+    name_in(&claude_dir().join("sessions"), id)
+}
+
+/// `session_name` among the registry files of `dir` (one small JSON file per running session).
+fn name_in(dir: &Path, id: &str) -> Option<String> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") { continue; }
+        let Some(v) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { continue };
+        if v.get("sessionId").and_then(|s| s.as_str()) == Some(id) {
+            return v.get("name").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).map(str::to_string);
+        }
+    }
+    None
+}
+
 /// Whether the CLI has conversation `id` on disk. None when Parcel doesn't know where it keeps them
 /// (the id is then trusted).
 pub fn exists(agent: &str, id: &str) -> Option<bool> {
@@ -314,6 +334,25 @@ pub fn transcript_written(transcript_path: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_session_is_found_by_its_id_in_the_registry() {
+        let dir = std::env::temp_dir().join(format!("parcel-sessions-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("101.json"), r#"{"sessionId":"aaa-111","name":"insyafatura-ab","status":"idle"}"#).unwrap();
+        std::fs::write(dir.join("102.json"), r#"{"sessionId":"bbb-222","name":"ihracat-gcb-kdv-istisna-donem"}"#).unwrap();
+        std::fs::write(dir.join("103.json"), r#"{"sessionId":"ccc-333","name":""}"#).unwrap();
+        std::fs::write(dir.join("104.json"), "not json").unwrap();
+        std::fs::write(dir.join("101.key"), r#"{"sessionId":"zzz-999","name":"a key file is no session"}"#).unwrap();
+        assert_eq!(name_in(&dir, "aaa-111").as_deref(), Some("insyafatura-ab"));
+        assert_eq!(name_in(&dir, "bbb-222").as_deref(), Some("ihracat-gcb-kdv-istisna-donem"));
+        assert_eq!(name_in(&dir, "ccc-333"), None, "an empty name says nothing");
+        assert_eq!(name_in(&dir, "zzz-999"), None);
+        assert_eq!(name_in(&dir, "nope"), None);
+        assert_eq!(name_in(&dir.join("missing"), "aaa-111"), None);
+        assert_eq!(session_name("codex", "aaa-111"), None, "only Claude Code keeps such a registry");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn claude_folder_names() {
