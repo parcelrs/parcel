@@ -1531,9 +1531,13 @@ impl Workspace {
     fn render_activity(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = self.ui_size();
         let acts = self.activities(cx);
-        let counts = [0u8, 1, 2].map(|s| acts.iter().filter(|a| a.state == s).count());
-        // Lists with nothing in them aren't offered; one that emptied while chosen falls back to Recent.
-        let sel = match self.activity_tab { k @ 0..=2 if counts[k as usize] > 0 => k, _ => 3 };
+        // Running and Waiting are what is running or waiting; Open is every open session, whatever it is doing
+        // (a session waiting for you is open too), and is offered once it has more than Recent shows.
+        let cap = self.state.settings.recent_count.max(1);
+        let counts = [acts.iter().filter(|a| a.state == 0).count(), acts.iter().filter(|a| a.state == 1).count(), acts.len()];
+        let offered = [counts[0] > 0, counts[1] > 0, counts[2] > cap];
+        // Lists that aren't offered aren't shown; one that vanished while chosen falls back to Recent.
+        let sel = match self.activity_tab { k @ 0..=2 if offered[k as usize] => k, _ => 3 };
         let w = 400.;
         // Under the pill, starting at its left edge (kept inside the window).
         let (left, top) = match self.activity_anchor.get() {
@@ -1544,7 +1548,7 @@ impl Workspace {
         // Recent: every session, the one used last on top, in one list (no workspace groups to break the order).
         let recent = sel == 3;
         let keep = if recent { self.state.settings.recent_count.max(1) } else { usize::MAX };
-        let shown: Vec<Activity> = acts.into_iter().filter(|a| recent || a.state == sel).take(keep).collect();
+        let shown: Vec<Activity> = acts.into_iter().filter(|a| recent || sel == 2 || a.state == sel).take(keep).collect();
         if shown.is_empty() {
             list = list.child(div().px_3().py_4().text_size(px(ui)).text_color(p.faint).child(match sel { 3 => "No sessions open.", 0 => "Nothing is running.", 1 => "Nothing is waiting for you.", _ => "No open terminals." }));
         }
@@ -1619,10 +1623,10 @@ impl Workspace {
         };
         let pop = popup(p).id("activity-pop").top(top).left(left).w(px(w)).max_h((self.viewport_h.get() - px(TITLE_H + 40.)).max(px(120.))).p_1().gap_1()
             .child(h_flex().gap_1().px_1()
-                .child(tab("act-recent", "Recent", counts.iter().sum::<usize>().min(self.state.settings.recent_count.max(1)), 3, cx))
-                .when(counts[0] > 0, |d| d.child(tab("act-running", "Running", counts[0], 0, cx)))
-                .when(counts[1] > 0, |d| d.child(tab("act-waiting", "Waiting", counts[1], 1, cx)))
-                .when(counts[2] > 0, |d| d.child(tab("act-open", "Open", counts[2], 2, cx))))
+                .child(tab("act-recent", "Recent", counts[2].min(cap), 3, cx))
+                .when(offered[0], |d| d.child(tab("act-running", "Running", counts[0], 0, cx)))
+                .when(offered[1], |d| d.child(tab("act-waiting", "Waiting", counts[1], 1, cx)))
+                .when(offered[2], |d| d.child(tab("act-open", "Open", counts[2], 2, cx))))
             .child(div().h(px(1.)).mx_1().bg(p.border))
             .child({
                 // The new list slides in from the side of the button chosen, easing out, while it fades in.

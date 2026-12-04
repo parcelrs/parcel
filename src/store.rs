@@ -207,6 +207,8 @@ pub struct SavedTab { pub kind: String, pub cwd: Option<PathBuf>, pub agent: Opt
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub renamed: bool,
     /// The agent was waiting for the person when this was saved: the tab comes back waiting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub waiting: bool,
+    /// When the tab was last used (ms since 1970), so the lists of sessions keep their order across a restart.
+    #[serde(default, skip_serializing_if = "is_zero")] pub used: u64,
     /// The project the tab belonged to, so it stays in that project's row when its folder is gone (a worktree
     /// deleted under a running agent) and comes back there.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub project: Option<String>,
@@ -214,6 +216,8 @@ pub struct SavedTab { pub kind: String, pub cwd: Option<PathBuf>, pub agent: Opt
     /// and whether the review was already handed back.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub review_of: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub review_sent: bool }
+
+fn is_zero(n: &u64) -> bool { *n == 0 }
 
 /// A command run from a project page, kept for its Recent list.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -412,6 +416,19 @@ fn iso_secs(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+    #[test]
+    fn a_saved_tab_keeps_its_wait_and_its_last_use_and_older_files_still_read() {
+        // A session file written before these fields existed.
+        let old: SavedTab = serde_json::from_str(r#"{"kind":"terminal","agent":"claude","session":"abc","name":"Claude Code"}"#).unwrap();
+        assert!(!old.waiting && old.used == 0);
+        // Nothing is written for a tab that isn't waiting and has no use yet.
+        let plain = serde_json::to_string(&SavedTab { kind: "terminal".into(), ..Default::default() }).unwrap();
+        assert!(!plain.contains("waiting") && !plain.contains("used"), "{plain}");
+        let tab = SavedTab { kind: "terminal".into(), waiting: true, used: 1_796_400_000_000, ..Default::default() };
+        let back: SavedTab = serde_json::from_str(&serde_json::to_string(&tab).unwrap()).unwrap();
+        assert!(back.waiting);
+        assert_eq!(back.used, 1_796_400_000_000);
+    }
     #[test]
     fn uses_stamped_together_at_launch_fall_back_to_their_last_conversation() {
         let mut a: BTreeMap<String, u64> = [("a", 1000), ("b", 1000), ("c", 1000), ("d", 900), ("e", 1200)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();

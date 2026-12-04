@@ -3557,7 +3557,14 @@ impl Workspace {
 
     fn saved_tab_kind(&self, t: &Tab, cx: &App) -> Option<crate::store::SavedTab> {
         match &t.kind {
-            TabKind::Terminal { view, title, agent } if agent.as_deref() != Some("ssh") => Some(crate::store::SavedTab { chat: self.chat_tabs.contains_key(&t.id), renamed: self.renamed_tabs.contains(&t.id), ..saved_terminal(view.read(cx), agent.clone(), Some(title.clone())) }),
+            TabKind::Terminal { view, title, agent } if agent.as_deref() != Some("ssh") => {
+                let renamed = self.renamed_tabs.contains(&t.id);
+                let r = view.read(cx);
+                // What the tab reads: the name given to it, else the title its agent gave the session, so a tab
+                // brought back before it starts still says what it is (not just "Claude Code").
+                let name = if renamed { title.clone() } else { agent_title(r).unwrap_or_else(|| title.clone()) };
+                Some(crate::store::SavedTab { chat: self.chat_tabs.contains_key(&t.id), renamed, used: self.tab_recency(t.id) as u64, ..saved_terminal(r, agent.clone(), Some(name)) })
+            }
             TabKind::File(FileTab { origin: FileOrigin::Local(path), .. }) => Some(crate::store::SavedTab { kind: "file".into(), path: Some(path.clone()), ..Default::default() }),
             TabKind::Preview(v) if v.remote.is_none() => Some(crate::store::SavedTab { kind: "file".into(), path: Some(v.path.clone()), ..Default::default() }),
             TabKind::Home { root, name } => Some(crate::store::SavedTab { kind: "home".into(), path: Some(root.clone()), name: Some(name.clone()), ..Default::default() }),
@@ -3834,6 +3841,8 @@ impl Workspace {
                         if let Some(id) = session { view.update(cx, |v, _| v.agent_session = Some(id)); }
                         if t.waiting { view.update(cx, |v, _| { v.awaiting = true; v.keep_waiting = true; }); }
                         if t.renamed { if let Some(id) = self.tabs.last().map(|x| x.id) { self.renamed_tabs.insert(id); } }
+                        // Its place among the sessions is where it was: the last time it was used.
+                        if t.used > 0 { if let Some(id) = self.tabs.last().map(|x| x.id) { self.tab_used.insert(id, t.used as u128); } }
                         // It was shown as chat when the session was saved.
                         if t.chat {
                             let tab = self.tabs.iter().find(|x| matches!(&x.kind, TabKind::Terminal { view: v, .. } if *v == view)).map(|x| x.id);
@@ -5277,6 +5286,15 @@ fn under_any(p: &Path, dirs: &[PathBuf]) -> bool { dirs.iter().any(|d| p.starts_
 /// A saved terminal's agent command, when it ran one (not a shell or an SSH session).
 fn saved_agent(t: &crate::store::SavedTab) -> Option<&str> {
     t.agent.as_deref().filter(|a| !a.trim().is_empty() && *a != "ssh" && t.kind == "terminal")
+}
+
+/// The title an agent gives its session ("✳ Fix login flow" is "Fix login flow"), once it has given one.
+fn agent_title(r: &TerminalView) -> Option<String> {
+    if !r.agent && r.active_agent.is_none() { return None; }
+    let title = r.title.as_deref()?.trim_start_matches(|c: char| !c.is_alphanumeric()).trim().to_string();
+    // A CLI that sets no title of its own shows its bare command.
+    let bare = r.active_command.as_deref().is_some_and(|c| c.split_whitespace().next() == Some(title.as_str()));
+    (!title.is_empty() && !bare).then_some(title)
 }
 
 /// A terminal for the saved session: its folder, the agent running in it (the tab's own, or one started by
