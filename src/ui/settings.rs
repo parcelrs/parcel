@@ -36,6 +36,8 @@ pub struct SettingsPage {
     terminal_font: Entity<InputState>,
     relay: Entity<InputState>,
     confirm_delete: Option<usize>,
+    /// The Mac's password dialog for Keep awake is open: its switch waits.
+    awake_busy: bool,
     /// The workspace whose icon picker is open in its card ("local:id").
     icon_for: Option<String>,
     /// The ship step shown in Actions' "Route selected action" card (index in `store::ACTIONS`).
@@ -64,11 +66,50 @@ impl SettingsPage {
                     if matches!(ev, InputEvent::Change) { let v = input.read(cx).value().to_string(); view.update(|s| set(s, v), window, cx); }
                 }).detach();
             }
-            SettingsPage { workspace: weak, page: Page::General, settings, shell, terminal_font, relay, confirm_delete: None, icon_for: None, route_action: 0, scroll: ScrollHandle::new(), card_sizes: Default::default(), drag_anchor: None }
+            SettingsPage { workspace: weak, page: Page::General, settings, shell, terminal_font, relay, confirm_delete: None, awake_busy: false, icon_for: None, route_action: 0, scroll: ScrollHandle::new(), card_sizes: Default::default(), drag_anchor: None }
         })
     }
 
+    /// Keep awake: off at once; on at once when allowed before, else after the system asks for the Mac's password
+    /// once (it can't be asked from the phone).
+    fn toggle_keep_awake(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.upgrade() else { return };
+        if ws.read(cx).settings().keep_awake { ws.update(cx, |ws, cx| ws.set_keep_awake(false, cx)); return; }
+        if crate::awake::ready() { ws.update(cx, |ws, cx| ws.set_keep_awake(true, cx)); return; }
+        self.awake_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async { crate::awake::allow() }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.awake_busy = false;
+                match result {
+                    Ok(()) => { if let Some(ws) = v.workspace.upgrade() { ws.update(cx, |ws, cx| ws.set_keep_awake(true, cx)); } }
+                    Err(e) if crate::awake::cancelled(&e) => {}
+                    Err(e) => { eprintln!("keep awake: {e:#}"); crate::ui::toast("Could not set it up: nothing was changed on your Mac", cx); }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// Takes the permission away again (the password once more) and switches Keep awake off.
+    fn forget_keep_awake(&mut self, cx: &mut Context<Self>) {
+        if let Some(ws) = self.workspace.upgrade() { ws.update(cx, |ws, cx| ws.set_keep_awake(false, cx)); }
+        self.awake_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async { crate::awake::forget() }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.awake_busy = false;
+                if let Err(e) = result { if !crate::awake::cancelled(&e) { eprintln!("keep awake: {e:#}"); crate::ui::toast("Could not remove it: it is still allowed", cx); } }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn update(&mut self, f: impl FnOnce(&mut Settings), window: &mut Window, cx: &mut Context<Self>) {
+        // Keep awake is switched by the phone too, and by its own handlers below: it stays what the Mac has.
+        if let Some(ws) = self.workspace.upgrade() { self.settings.keep_awake = ws.read(cx).settings().keep_awake; }
         f(&mut self.settings);
         let s = self.settings.clone();
         let _ = self.workspace.update(cx, |ws, cx| ws.apply_settings(s, window, cx));
@@ -291,6 +332,8 @@ impl SettingsPage {
         let deck_scope = metrics::segmented("deck-scope", &["All workspaces", "This workspace"], if s.deck_scope == "workspace" { 1 } else { 0 }, metrics::small(), p, window, cx, move |i, w, cx| {
             let _ = this.update(cx, |v, cx| v.update(|s| s.deck_scope = if i == 1 { "workspace".into() } else { "all".into() }, w, cx));
         });
+        // What the Mac has: the phone can switch it while this page is open.
+        let keep_awake = self.workspace.upgrade().map(|ws| ws.read(cx).settings().keep_awake).unwrap_or(s.keep_awake);
         v_flex().gap_4()
             // The first-run setup, any time.
             .child(group("Setup", p).child(rows(p)
@@ -299,6 +342,12 @@ impl SettingsPage {
             .child(group("Menu bar", p).child(rows(p)
                 .child(row(true, "Show dev servers in the menu bar", "Ports, memory and uptime of local dev servers, one click away.",
                     toggle("menu-bar-servers", s.menu_bar_servers, true, p, cx.listener(|v, _, w, cx| v.update(|s| s.menu_bar_servers = !s.menu_bar_servers, w, cx))), p))))
+            // macOS only: the Mac stays awake with the lid closed while agents work (see awake.rs).
+            .when(crate::awake::supported(), |d| d.child(group("Sleep", p).child(rows(p)
+                .child(row(true, "Keep the Mac awake while agents work", "Closing the lid doesn't stop a working agent, and the Mac sleeps again soon after it finishes. It gets warm, so not in a bag. Asks for your Mac password once (the window says \"osascript\"); the phone can switch it too.",
+                    toggle("keep-awake", keep_awake, !self.awake_busy, p, cx.listener(|v, _, _, cx| v.toggle_keep_awake(cx))), p))
+                .when(crate::awake::ready(), |d| d.child(row(false, "Allowed without a password", "Parcel can change only the sleep setting, without asking again. Removing it asks for your password once more.",
+                    small_button("keep-awake-forget".into(), "Remove", p).when(self.awake_busy, |d| d.opacity(0.45)).when(!self.awake_busy, |d| d.on_click(cx.listener(|v, _, _, cx| v.forget_keep_awake(cx)))), p))))))
             .child(group("Goals", p).child(rows(p)
                 .child(row(true, "Open goals at once", "Across projects. Another one can be set once one of them is reached.",
                     stepper("max-goals", s.max_open_goals as f32, |s, d| s.max_open_goals = (s.max_open_goals as f32 + d).clamp(1., 10.) as usize, p, cx), p))

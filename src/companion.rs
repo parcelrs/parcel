@@ -11,7 +11,15 @@ use std::time::Duration;
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct State { pub agents: Vec<AgentInfo>, pub projects: Vec<ProjectInfo>, pub tools: Vec<String>,
     /// The workspaces in the Mac's order, for the phone's picker.
-    #[serde(default)] pub workspaces: Vec<String>, #[serde(default)] pub accounts: Vec<crate::accounts::ToolAccounts> }
+    #[serde(default)] pub workspaces: Vec<String>, #[serde(default)] pub accounts: Vec<crate::accounts::ToolAccounts>,
+    /// Keep awake with the lid closed; absent where the Mac can't (the phone hides its switch).
+    #[serde(skip_serializing_if = "Option::is_none")] pub awake: Option<AwakeInfo> }
+
+/// Keep awake as the phone sees it: `on` is the setting, `holding` that the Mac is being kept awake right now, `ready`
+/// that it was allowed once on the Mac (without that the phone can't switch it on: asking for the password needs the
+/// person at the Mac, so the phone says to set it up there first).
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct AwakeInfo { pub on: bool, pub holding: bool, pub ready: bool }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct AgentInfo {
@@ -156,6 +164,8 @@ pub enum Down {
     New { root: String, tool: String, text: String },
     /// Switch a tool to a saved account (aisw), when a limit ran out.
     Account { tool: String, profile: String },
+    /// Keep the Mac awake with the lid closed while agents work: on or off (on only once allowed on the Mac).
+    Awake { on: bool },
     /// The phone just connected: it wants everything again.
     Hello,
     /// The phone opened a project's page: its git and deploy picture.

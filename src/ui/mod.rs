@@ -61,6 +61,8 @@ pub fn quit_app(cx: &mut App) {
     let _ = cx;
     // A test run's processes are not left behind at work.
     crate::testrun::kill_all();
+    // The Mac may sleep again (a no-op unless Keep awake is holding it).
+    crate::awake::release_on_quit();
     std::process::exit(0);
 }
 
@@ -1234,6 +1236,26 @@ impl Workspace {
             }
         }).detach();
 
+        // Keep awake (Settings › General, the phone): the Mac stays awake with the lid closed while agents work, and
+        // sleeps again a minute and a half after. Nothing runs while it is off and not holding.
+        cx.spawn(async move |this, cx| {
+            // A switch a crash left on is let go, and whether Parcel may flip it is looked up.
+            cx.background_spawn(async { crate::awake::on_launch() }).await;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                let Ok((enabled, working, waiting)) = this.update(cx, |ws, cx| { let (w, a) = ws.keep_awake_needed(cx); (ws.state.settings.keep_awake, w, a) }) else { break };
+                // The permission is gone (removed by hand): the setting follows, so Settings never shows "on" for something that isn't working.
+                if enabled && !crate::awake::ready() {
+                    let _ = this.update(cx, |ws, cx| { ws.set_keep_awake(false, cx); crate::ui::toast("Keep awake is off: Parcel can no longer change the sleep setting. Turn it on in Settings to allow it again", cx); });
+                    continue;
+                }
+                if !enabled && !crate::awake::holding() { continue; }
+                if let Some(note) = cx.background_spawn(async move { crate::awake::tick(enabled, working, waiting) }).await {
+                    let _ = cx.update(|cx| crate::ui::toast(note, cx));
+                }
+            }
+        }).detach();
+
         // Live terminal & CLI agent hook events (zsh preexec/precmd/chpwd, Claude/Codex hooks, `parcel` CLI).
         let mut hook_rx = crate::hooks::subscribe();
         let hook_window = this.window;
@@ -1320,6 +1342,24 @@ impl Workspace {
         self.apply_theme(window, cx);
         let (font, size) = self.terminal_font(cx);
         for t in self.bottom_terms.clone() { let font = font.clone(); t.update(cx, |t, cx| { t.font = font; t.font_size = size; cx.notify(); }); }
+        cx.notify();
+    }
+
+    /// Whether the Mac has something to stay awake for: (an agent at work or a command running, an agent waiting
+    /// for an answer the phone can give).
+    fn keep_awake_needed(&self, cx: &App) -> (bool, bool) {
+        if !self.state.settings.keep_awake { return (false, false); }
+        let acts = self.activities_now(cx);
+        (acts.iter().any(|a| a.state == 0), self.companion_tx.is_some() && acts.iter().any(|a| a.state == 1))
+    }
+
+    /// Switches "keep the Mac awake while agents work" (Settings, the phone) and remembers it. Switching it off lets
+    /// the Mac sleep again at once. Turning it on needs the permission asked for in Settings first (`awake::allow`).
+    pub fn set_keep_awake(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.state.settings.keep_awake == on { return; }
+        self.state.settings.keep_awake = on;
+        self.save_state();
+        if !on { cx.background_spawn(async { crate::awake::tick(false, false, false); }).detach(); }
         cx.notify();
     }
 

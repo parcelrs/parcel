@@ -37,6 +37,10 @@ pub struct Settings {
     pub editor_font_size: f32,
     /// Show running dev servers in the menu bar.
     pub menu_bar_servers: bool,
+    /// Keep the Mac awake with the lid closed while agents work (macOS; `awake.rs`). Off until asked for, and
+    /// only after the person allowed it once.
+    #[serde(default)]
+    pub keep_awake: bool,
     /// When to show the transfer review: "smart" (default), "always" or "never".
     pub confirm_transfers: String,
     pub browser_show_hidden: bool,
@@ -178,7 +182,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self { theme_mode: "system".into(), ui_font_size: 13., terminal_font_size: 12.,
             terminal_font_family: String::new(), auto_hide_sidebars: true, shell: String::new(),
-            update_channel: "stable".into(), auto_update: true, update_url: String::new(), editor_font_size: 12., menu_bar_servers: true, confirm_transfers: "smart".into(),
+            update_channel: "stable".into(), auto_update: true, update_url: String::new(), editor_font_size: 12., menu_bar_servers: true, keep_awake: false, confirm_transfers: "smart".into(),
             browser_show_hidden: true, browser_folders_first: true, file_icons: "default".into(), bypass_permissions: true, commit_agent: default_commit_agent(), commit_style: default_commit_style(), hide_agent_credits: true, clean_hidden_chars: true, restore_session: true, onboarded: false, diff_split: false, tab_agent_icons: true, recent_count: default_recent_count(),
             notify_waiting: true, notify_done: true, notify_failed: true, notify_uploads: true, notify_limits: false, notify_github: true, notify_background_only: true, notify_sound: false, sync_workspaces: false, relay_url: String::new(), max_open_goals: default_max_open_goals(), deck_scope: default_deck_scope(), auto_switch_accounts: false, last_new_tab: String::new(), review_agent: String::new(), review_rounds: default_review_rounds(), action_routes: BTreeMap::new() }
     }

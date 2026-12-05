@@ -125,7 +125,8 @@ impl Workspace {
         }
         let tools = self.cli_tools.iter().filter(|t| t.key != "ssh").map(|t| t.command.clone()).collect();
         let workspaces = self.workspace_entries().into_iter().map(|e| e.1).collect();
-        (PhoneState { agents, projects, tools, workspaces, accounts: self.accounts.clone() }, icons)
+        let awake = crate::awake::supported().then(|| crate::companion::AwakeInfo { on: self.state.settings.keep_awake, holding: crate::awake::holding(), ready: crate::awake::ready() });
+        (PhoneState { agents, projects, tools, workspaces, accounts: self.accounts.clone(), awake }, icons)
     }
 
     fn companion_push(&mut self, cx: &mut Context<Self>) {
@@ -236,6 +237,15 @@ impl Workspace {
                 if let Some(tab) = tab { self.review_from_phone(tab, &action, window, cx); self.companion_push(cx); }
             }
             Down::Account { tool, profile } => self.switch_account(tool, profile, cx),
+            Down::Awake { on } => {
+                // Allowing it asks for the Mac's password, so it is done at the Mac once; from here only the switch.
+                if on && !(crate::awake::supported() && crate::awake::ready()) {
+                    if let Some(tx) = &self.companion_tx { let _ = tx.unbounded_send(Up::Note { text: "Set up Keep awake on the Mac first: Parcel › Settings › General › Sleep".into() }); }
+                    return;
+                }
+                self.set_keep_awake(on, cx);
+                self.companion_push(cx);
+            }
             Down::Inspect { root } => self.companion_inspect(PathBuf::from(root), cx),
             Down::Git { root, action, arg } => self.companion_git(PathBuf::from(root), action, arg, window, cx),
             Down::New { root, tool, text } => {

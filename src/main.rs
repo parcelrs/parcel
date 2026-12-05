@@ -1,5 +1,6 @@
 mod ai;
 mod appicon;
+mod awake;
 mod cleanup;
 mod cliupdate;
 mod config;
