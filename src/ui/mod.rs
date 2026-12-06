@@ -2153,8 +2153,7 @@ impl Workspace {
             let visible = self.tabs_of(Some(&key), cx);
             let back = if !changed { None }
                 else if self.active_tab.is_some_and(|id| visible.contains(&id)) { self.active_tab }
-                else { let own = |id: &u64| self.tab(*id).is_some_and(|t| self.tab_project(t, cx).as_ref() == Some(&key));
-                    self.last_tab.get(&key).copied().filter(|id| visible.contains(id)).or_else(|| visible.iter().copied().find(own)) };
+                else { self.front_tab_of(&key, &visible, cx) };
             match back {
                 Some(id) => { self.welcome_open = false; self.settings_page = None; self.active_tab = Some(id); self.last_tab.insert(key.clone(), id); self.reveal_tab.set(true); }
                 None => self.open_home(root, name, cx),
@@ -3702,7 +3701,9 @@ impl Workspace {
             }
         }
         let bottom_tabs = self.bottom_terms.iter().map(|t| t.read(cx)).filter(|t| !t.exited).map(|t| saved_terminal(t, None, None)).collect();
-        self.state.session = crate::store::Session { tabs, active, welcome: self.welcome_open, bottom: vec![], bottom_tabs, bottom_open: self.terminal_open };
+        let mut fronts: Vec<(String, usize)> = self.last_tab.iter().filter_map(|(k, id)| place.get(id).map(|i| (k.clone(), *i))).collect();
+        fronts.sort();
+        self.state.session = crate::store::Session { tabs, active, fronts, welcome: self.welcome_open, bottom: vec![], bottom_tabs, bottom_open: self.terminal_open };
     }
 
     /// Reopens the last session's tabs: shells in their folders, CLI agents resuming their conversation
@@ -3753,6 +3754,7 @@ impl Workspace {
                 self.reviews.push(review::Review::new(source, reviewer, state, false, self.state.settings.review_rounds, true));
             }
         }
+        for (key, i) in &session.fronts { if let Some(&id) = made.get(i) { self.last_tab.insert(key.clone(), id); } }
         for t in &bottom {
             let plan = plans.next().flatten();
             let Some(cwd) = t.cwd.clone().filter(|c| c.is_dir()) else { continue };
@@ -4369,6 +4371,18 @@ impl Workspace {
         let wt = project.worktrees.iter().filter(|w| root.starts_with(&w.path)).max_by_key(|w| w.path.as_os_str().len())
             .or_else(|| project.worktrees.iter().find(|w| w.main))?.path.clone();
         Some((key, wt))
+    }
+
+    /// The tab of project `key` to bring forward when it is shown again, among its `visible` tabs: the one that was
+    /// in front there last; failing that (closed, or not seen since a restart) the one used most recently, else
+    /// its first. None when the project has no tab of its own.
+    fn front_tab_of(&self, key: &str, visible: &[u64], cx: &App) -> Option<u64> {
+        if let Some(id) = self.last_tab.get(key).copied().filter(|id| visible.contains(id)) { return Some(id); }
+        let mut best: Option<u64> = None;
+        for id in visible.iter().copied().filter(|id| self.tab(*id).is_some_and(|t| self.tab_project(t, cx).as_deref() == Some(key))) {
+            if best.is_none_or(|b| self.tab_used.get(&id) > self.tab_used.get(&b)) { best = Some(id); }
+        }
+        best
     }
 
     /// The tab row's tabs: the selected project's, so other projects' terminals and files don't mix in.

@@ -42,7 +42,7 @@ impl Render for Workspace {
         if self.settings_page.is_none() && !self.welcome_open && !self.setup_open && self.reorder_drag.is_none() {
             let visible = self.visible_tabs(cx);
             if !self.active_tab.is_some_and(|id| visible.contains(&id)) {
-                let last = self.selected.as_ref().and_then(|k| self.last_tab.get(k).copied()).filter(|id| visible.contains(id));
+                let last = self.selected.clone().and_then(|k| self.front_tab_of(&k, &visible, cx));
                 // Picked here because the shown project or workspace changed, not by the user: it doesn't count as
                 // using that tab (lists ordered by use stay as they were when the workspace switches).
                 match last.or_else(|| visible.last().copied()) {
@@ -67,6 +67,13 @@ impl Render for Workspace {
                 // Kept across runs too: the project's (or worktree's) folder was used now.
                 let root = self.tabs.iter().find(|t| t.id == id).and_then(|t| self.tab_root(t, cx));
                 self.touch(root);
+                // The project's (and worktree's) tab in front last, however the tab came to the front (opened,
+                // closed next to, clicked): coming back to the project brings this one forward.
+                if let Some(t) = self.tab(id) {
+                    let (key, wt) = (self.tab_project(t, cx), self.tab_worktree(t, cx).map(|(_, w)| w));
+                    if let Some(key) = key { self.last_tab.insert(key, id); }
+                    if let Some(wt) = wt { self.last_tab.insert(format!("wt:{}", wt.display()), id); }
+                }
             }
             self.front_seen = self.active_tab;
         }

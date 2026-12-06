@@ -238,6 +238,9 @@ pub struct RunRecord {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session { pub tabs: Vec<SavedTab>, pub active: Option<usize>,
+    /// The tab each project (or worktree) had in front last, as its place in `tabs`, so coming back to a project
+    /// after a restart lands where the person was.
+    pub fronts: Vec<(String, usize)>,
     /// The welcome page was on screen: it opens again.
     #[serde(default)] pub welcome: bool,
     /// The bottom panel's terminals by folder (written by older versions; `bottom_tabs` replaces it).
@@ -432,6 +435,14 @@ mod activity_tests {
         let back: SavedTab = serde_json::from_str(&serde_json::to_string(&tab).unwrap()).unwrap();
         assert!(back.waiting);
         assert_eq!(back.used, 1_796_400_000_000);
+    }
+    #[test]
+    fn a_session_keeps_each_projects_front_tab_and_older_files_still_read() {
+        let old: Session = serde_json::from_str(r#"{"tabs":[],"active":null}"#).unwrap();
+        assert!(old.fronts.is_empty());
+        let s = Session { fronts: vec![("proj-a".into(), 2), ("wt:/w/b".into(), 0)], ..Default::default() };
+        let back: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.fronts, vec![("proj-a".to_string(), 2), ("wt:/w/b".to_string(), 0)]);
     }
     #[test]
     fn uses_stamped_together_at_launch_fall_back_to_their_last_conversation() {
