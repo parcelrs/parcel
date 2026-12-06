@@ -1,8 +1,9 @@
-//! Menu bar item listing the dev servers running on this computer: one row per listening port, a click opens its
-//! process tree and per-process resource use inline. Installed and removed at runtime from Settings › General › Menu bar.
+//! Menu bar item listing what runs for development on this computer, in tabs: servers (one row per listening port, a click
+//! opens its process tree and per-process resource use inline), watchers and checks (no port: where they came from, and a
+//! Stop), and the programs using the most memory and CPU. Installed and removed at runtime from Settings › General › Menu bar.
 use super::{Workspace, metrics, theme::Palette};
 use super::view::Tipped as _;
-use crate::servers::{self, Proc, Server, Snapshot};
+use crate::servers::{self, Job, Kind, Proc, Server, Snapshot};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{ActiveTheme as _, Icon, h_flex, v_flex};
@@ -25,7 +26,7 @@ const MENU_OPEN: &str = "parcel-servers-open";
 const MENU_HIDE: &str = "parcel-servers-hide";
 
 /// The tray icon, its popover and the task keeping the count current. Present only while the item is shown.
-struct Tray { icon: tray_icon::TrayIcon, popup: Option<AnyWindowHandle>, closed_at: Option<Instant>, count: usize, _poll: Task<()> }
+struct Tray { icon: tray_icon::TrayIcon, popup: Option<AnyWindowHandle>, closed_at: Option<Instant>, count: (usize, usize, usize), _poll: Task<()> }
 impl Global for Tray {}
 
 /// Where to send "open terminal" and "restart": the main window's workspace.
@@ -201,10 +202,10 @@ pub fn install(main: MainWindow, cx: &mut App) {
     // Keep the count next to the icon current, even while the popover is closed.
     let poll = cx.spawn(async move |cx| loop {
         let snap = cx.background_spawn(async { servers::scan() }).await;
-        let _ = cx.update(|cx| set_count(snap.servers.len(), cx));
+        let _ = cx.update(|cx| set_count(&snap, cx));
         cx.background_executor().timer(Duration::from_secs(5)).await;
     });
-    cx.set_global(Tray { icon, popup: None, closed_at: None, count: 0, _poll: poll });
+    cx.set_global(Tray { icon, popup: None, closed_at: None, count: (0, 0, 0), _poll: poll });
     if std::env::args().any(|arg| arg == "--servers") {
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_millis(150)).await;
@@ -242,12 +243,22 @@ fn open_parcel(cx: &mut App) {
     let _ = main.window.update(cx, |_, w, _| w.activate_window());
 }
 
-fn set_count(n: usize, cx: &mut App) {
+/// The number beside the icon is everything running (servers, watchers, checks); the tooltip says which.
+fn set_count(snap: &Snapshot, cx: &mut App) {
     let Some(tray) = cx.try_global::<Tray>() else { return };
-    if tray.count == n { return; }
+    let now = snap.counts();
+    if tray.count == now { return; }
     let tray = cx.global_mut::<Tray>();
-    tray.count = n;
-    tray.icon.set_title(if n == 0 { None } else { Some(n.to_string()) });
+    tray.count = now;
+    let total = now.0 + now.1 + now.2;
+    tray.icon.set_title(if total == 0 { None } else { Some(total.to_string()) });
+    let _ = tray.icon.set_tooltip(Some(tooltip(now)));
+}
+
+fn tooltip((servers, watchers, checks): (usize, usize, usize)) -> String {
+    let part = |n: usize, one: &str, many: &str| (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
+    let parts: Vec<String> = [part(servers, "server", "servers"), part(watchers, "watcher", "watchers"), part(checks, "check", "checks")].into_iter().flatten().collect();
+    if parts.is_empty() { "Parcel · Nothing running".to_string() } else { format!("Parcel · {} running", parts.join(", ")) }
 }
 
 fn toggle(rect: tray_icon::Rect, cx: &mut App) {
@@ -305,6 +316,14 @@ fn close_popup(window: &mut Window, cx: &mut App) {
 /// What Parcel knows about a server: the terminal tab it runs in and the command that started it.
 struct Session { tab: u64, title: String, command: Option<(std::path::PathBuf, String)> }
 
+/// The popover's tabs, in the order of the control.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab { Servers, Watchers, Checks, Heavy }
+
+impl Tab {
+    fn of(i: usize) -> Tab { match i { 1 => Tab::Watchers, 2 => Tab::Checks, 3 => Tab::Heavy, _ => Tab::Servers } }
+}
+
 pub struct ServersView {
     snap: Snapshot,
     history: HashMap<u16, VecDeque<(f32, f32)>>,
@@ -318,6 +337,10 @@ pub struct ServersView {
     loaded: bool,
     /// Servers asked to stop (by port), shown as stopping until they are gone.
     stopping: HashSet<u16>,
+    tab: Tab,
+    /// Watchers and checks opened to show where they came from, and those asked to stop (by pid).
+    open_jobs: HashSet<u32>,
+    stopping_jobs: HashSet<u32>,
     _poll: Task<()>,
 }
 
@@ -332,12 +355,25 @@ impl ServersView {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self { snap: Snapshot::default(), history: HashMap::new(), focus, resize_pending: Default::default(), expanded: HashSet::new(),
-            collapsed: HashSet::new(), cleaning: false, selected: HashSet::new(), loaded: false, stopping: HashSet::new(), _poll: poll }
+            collapsed: HashSet::new(), cleaning: false, selected: HashSet::new(), loaded: false, stopping: HashSet::new(), tab: Tab::Servers, open_jobs: HashSet::new(), stopping_jobs: HashSet::new(), _poll: poll }
     }
 
     /// Stop: the card dims at once and goes when the server has; the list is read again soon after.
     fn stop_server(&mut self, port: u16, pid: u32, cx: &mut Context<Self>) {
         self.stopping.insert(port);
+        servers::stop(pid);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(700)).await;
+            let _ = this.update(cx, |v, cx| v.refresh_now(cx));
+            cx.background_executor().timer(Duration::from_millis(1800)).await;
+            let _ = this.update(cx, |v, cx| v.refresh_now(cx));
+        }).detach();
+    }
+
+    /// Stop a watcher or a check: the card dims at once and goes when the command has.
+    fn stop_job(&mut self, pid: u32, cx: &mut Context<Self>) {
+        self.stopping_jobs.insert(pid);
         servers::stop(pid);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -365,7 +401,9 @@ impl ServersView {
         self.history.retain(|port, _| snap.servers.iter().any(|s| s.port == *port));
         self.expanded.retain(|port| snap.servers.iter().any(|s| s.port == *port));
         self.collapsed.retain(|(port, pid)| snap.servers.iter().any(|s| s.port == *port && s.procs.iter().any(|p| p.pid == *pid)));
-        set_count(snap.servers.len(), cx);
+        self.open_jobs.retain(|pid| snap.jobs.iter().any(|j| j.pid == *pid));
+        self.stopping_jobs.retain(|pid| snap.jobs.iter().any(|j| j.pid == *pid));
+        set_count(&snap, cx);
         self.selected.retain(|port| snap.servers.iter().any(|s| s.port == *port));
         self.stopping.retain(|port| snap.servers.iter().any(|s| s.port == *port));
         self.snap = snap;
@@ -373,11 +411,14 @@ impl ServersView {
         cx.notify();
     }
 
-    fn session(&self, s: &Server, cx: &App) -> Option<Session> {
+    fn session(&self, s: &Server, cx: &App) -> Option<Session> { self.session_of(&s.ancestors, cx) }
+
+    /// The terminal tab that started a command, from its parent chain.
+    fn session_of(&self, ancestors: &[u32], cx: &App) -> Option<Session> {
         let main = cx.try_global::<MainWindow>()?;
         let ws = main.workspace.upgrade()?;
         let ws = ws.read(cx);
-        ws.terminal_for(&s.ancestors, cx).map(|(tab, title, command)| Session { tab, title, command })
+        ws.terminal_for(ancestors, cx).map(|(tab, title, command)| Session { tab, title, command })
     }
 
     fn open_terminal(tab: u64, window: &mut Window, cx: &mut App) {
@@ -410,6 +451,11 @@ fn mb(bytes: u64) -> String {
     else if m > 0. && m < 1. { "<1 MB".into() }
     else { format!("{m:.0} MB") }
 }
+
+/// How long a check ran: seconds when short.
+fn took(secs: u64) -> String { if secs < 60 { format!("{secs}s") } else { servers::human_uptime(secs) } }
+
+fn ago(secs: u64) -> String { if secs < 60 { "just now".to_string() } else { format!("{} ago", servers::human_uptime(secs)) } }
 
 fn fmt_cpu(cpu: f32) -> String {
     if !cpu.is_finite() || cpu <= 0. { "0%".into() }
@@ -488,7 +534,8 @@ impl Render for ServersView {
                 .font_family(cx.theme().font_family.clone()).text_size(px(metrics::body()))
                 .child(self.render_header(&p, cx))
                 .child(self.render_summary(&p, cx))
-                .child(self.render_list((max_h - 170.).max(100.), &p, cx))
+                .child(self.render_tabs(&p, window, cx))
+                .child(self.render_list((max_h - 215.).max(100.), &p, cx))
                 .child(self.render_footer(&p, cx)))
     }
 }
@@ -506,9 +553,9 @@ impl ServersView {
     fn render_header(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex().h(px(42.)).px(px(12.)).gap_2().items_center().flex_shrink_0()
             .child(Icon::new(IconName::Server).size(px(14.)).text_color(p.icon))
-            .child(div().font_weight(FontWeight::MEDIUM).child("Local servers"))
+            .child(div().font_weight(FontWeight::MEDIUM).child("Dev processes"))
             .child(div().px_1p5().py(px(1.)).rounded(px(4.)).bg(p.hover_strong)
-                .text_size(px(metrics::caption())).text_color(p.muted).child(self.snap.servers.len().to_string()))
+                .text_size(px(metrics::caption())).text_color(p.muted).child(self.snap.running().to_string()))
             .child(div().flex_1())
             .child(super::view::bar_button_tip("servers-refresh", IconName::RefreshCw, "Refresh now", p, cx.listener(|v, _, _, cx| v.refresh_now(cx))))
             .child(super::view::bar_button_tip("servers-settings", IconName::Settings, "Settings", p, |_, window, cx| {
@@ -532,21 +579,54 @@ impl ServersView {
         };
         v_flex().px(px(10.)).pb_2().gap_1p5().flex_shrink_0()
             .child(h_flex().gap_2()
-                .child(stat("Server memory", mb(self.snap.servers_mem()), IconName::MemoryStick))
-                .child(div().id("servers-cpu-summary").flex_1().tip("CPU of the servers and their children. 100% is one logical core.")
-                    .child(stat("Server CPU", fmt_cpu(self.snap.servers_cpu()), IconName::Activity))))
+                .child(stat("Dev memory", mb(self.snap.dev_mem()), IconName::MemoryStick))
+                .child(div().id("servers-cpu-summary").flex_1().tip("CPU of everything listed here (servers, watchers, checks) and what they started. 100% is one logical core.")
+                    .child(stat("Dev CPU", fmt_cpu(self.snap.dev_cpu()), IconName::Activity))))
             .when(self.snap.total_mem > 0, |d| d.child(h_flex().px_1().items_center().justify_between().text_size(px(metrics::caption())).text_color(p.faint)
-                .child("Computer memory")
-                .child(div().font_family(mono).child(format!("{} / {}", mb(self.snap.used_mem), mb(self.snap.total_mem))))))
+                .child("Computer")
+                .child(div().font_family(mono).child(format!("{:.0}% CPU · {} / {}", self.snap.total_cpu, mb(self.snap.used_mem), mb(self.snap.total_mem))))))
+    }
+
+    fn render_tabs(&self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (s, w, c) = self.snap.counts();
+        let named = |name: &str, n: usize| if n == 0 { name.to_string() } else { format!("{name} {n}") };
+        let labels = [named("Servers", s), named("Watchers", w), named("Checks", c), "Heavy".to_string()];
+        let refs: Vec<&str> = labels.iter().map(|l| l.as_str()).collect();
+        let this = cx.entity().downgrade();
+        div().px(px(10.)).pb_2().flex_shrink_0()
+            .child(metrics::segmented_wide("servers-tabs", &refs, self.tab as usize, metrics::small(), p, window, cx, move |i, _, cx| {
+                let _ = this.update(cx, |v, cx| { v.tab = Tab::of(i); v.cleaning = false; v.selected.clear(); cx.notify(); });
+            }))
     }
 
     fn render_list(&self, max_h: f32, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match self.tab {
+            Tab::Servers => self.servers_list(p, cx),
+            Tab::Watchers => self.jobs_list(Kind::Watcher, p, cx),
+            Tab::Checks => self.jobs_list(Kind::Check, p, cx),
+            Tab::Heavy => self.heavy_list(p, cx),
+        };
+        div().id(("servers-scroll", self.tab as usize)).w_full().max_h(px(max_h)).overflow_y_scroll().child(body)
+    }
+
+    /// Nothing to show on a tab: a spinner while the first look is under way, then what would appear here.
+    fn empty_state(&self, title: &str, hint: &str, p: &Palette) -> Div {
+        v_flex().py(px(24.)).items_center().gap_2()
+            .child(if self.loaded { Icon::new(IconName::Radio).size(px(22.)).text_color(p.faint).into_any_element() } else { super::icons::spinner(20., p.muted).into_any_element() })
+            .child(div().text_color(p.muted).child(if self.loaded { title.to_string() } else { "Looking…".to_string() }))
+            .child(div().text_size(px(metrics::caption())).text_color(p.faint).child(hint.to_string()))
+    }
+
+    /// "Idle · 3d 4h": up for half a day and using no CPU, likely forgotten.
+    fn idle_pill(uptime: u64, p: &Palette) -> Div {
+        div().flex_shrink_0().text_size(px(metrics::caption())).text_color(p.warning).px_1p5().py(px(1.)).rounded(px(4.)).bg(p.hover)
+            .child(format!("Idle · {}", servers::human_uptime(uptime)))
+    }
+
+    fn servers_list(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mut list = v_flex().px(px(8.)).pb_2().gap(px(5.));
         if self.snap.servers.is_empty() {
-            list = list.child(v_flex().py(px(24.)).items_center().gap_2()
-                .child(if self.loaded { Icon::new(IconName::Radio).size(px(22.)).text_color(p.faint).into_any_element() } else { super::icons::spinner(20., p.muted).into_any_element() })
-                .child(div().text_color(p.muted).child(if self.loaded { "No servers running" } else { "Looking for servers…" }))
-                .child(div().text_size(px(metrics::caption())).text_color(p.faint).child("Start a dev server in any terminal.")));
+            list = list.child(self.empty_state("No servers running", "Start a dev server in any terminal.", p));
         }
         for server in &self.snap.servers {
             let open = self.expanded.contains(&server.port) && !self.cleaning;
@@ -559,7 +639,128 @@ impl ServersView {
                 .with_animation(ElementId::Name(format!("server-in-{}", server.port).into()), Animation::new(Duration::from_millis(260)).with_easing(|t| 1. - (1. - t).powi(3)),
                     |d, t| d.opacity(t).relative().top(px(6. * (1. - t)))));
         }
-        div().id("servers-scroll").w_full().max_h(px(max_h)).overflow_y_scroll().child(list)
+        list
+    }
+
+    /// Watchers or checks: one card per command, opened to show where it came from. Checks that ended in the last
+    /// minutes are listed under the running ones.
+    fn jobs_list(&self, kind: Kind, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let mut list = v_flex().px(px(8.)).pb_2().gap(px(5.));
+        let jobs: Vec<&Job> = self.snap.jobs.iter().filter(|j| j.kind == kind).collect();
+        let recent = if kind == Kind::Check { servers::recent() } else { vec![] };
+        if jobs.is_empty() && recent.is_empty() {
+            list = list.child(match kind {
+                Kind::Watcher => self.empty_state("No watchers running", "Programs that rebuild on every change, like pnpm dev, show up here.", p),
+                Kind::Check => self.empty_state("No checks running", "Lint, type checks, tests and builds show up here while they run.", p),
+            });
+        }
+        for j in jobs {
+            let open = self.open_jobs.contains(&j.pid);
+            let stopping = self.stopping_jobs.contains(&j.pid);
+            list = list.child(v_flex().id(("job-card", j.pid as usize)).w_full().flex_shrink_0().rounded(px(8.)).bg(p.card).overflow_hidden()
+                .when(stopping, |d| d.opacity(0.45))
+                .child(self.job_row(j, open, p, cx))
+                .when(open, |d| d.child(self.job_detail(j, p, cx)))
+                .with_animation(ElementId::Name(format!("job-in-{}", j.pid).into()), Animation::new(Duration::from_millis(260)).with_easing(|t| 1. - (1. - t).powi(3)),
+                    |d, t| d.opacity(t).relative().top(px(6. * (1. - t)))));
+        }
+        if !recent.is_empty() { list = list.child(self.finished_list(&recent, p, cx)); }
+        list
+    }
+
+    fn job_row(&self, j: &Job, open: bool, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let pid = j.pid;
+        let group: SharedString = format!("job-row-{pid}").into();
+        let ground = p.card.blend(p.hover);
+        let mono = Self::mono(cx);
+        let from = self.session_of(&j.ancestors, cx).map(|s| s.title);
+        let line = match &from { Some(t) => format!("{} · {t}", servers::human_uptime(j.uptime)), None => servers::human_uptime(j.uptime) };
+        h_flex().id(("job", pid as usize)).group(group.clone()).relative().w_full().h(px(64.)).px_2p5().gap_2().items_center().cursor_pointer()
+            .hover(|d| d.bg(ground))
+            .on_click(cx.listener(move |v, _, _, cx| { if !v.open_jobs.remove(&pid) { v.open_jobs.insert(pid); } cx.notify(); }))
+            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).flex_shrink_0().text_color(p.faint))
+            .child(v_flex().flex_1().min_w_0().gap(px(3.))
+                .child(h_flex().gap_1p5().items_center()
+                    .child(div().size(px(5.)).rounded_full().bg(if j.kind == Kind::Check { p.accent } else { p.success }).flex_shrink_0())
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(j.project.clone()))
+                    .when(servers::forgotten(j.uptime, j.cpu), |d| d.child(Self::idle_pill(j.uptime, p))))
+                .child(div().truncate().font_family(mono.clone()).text_size(px(metrics::caption())).text_color(p.muted).child(j.command.clone()))
+                .child(div().truncate().text_size(px(metrics::caption())).text_color(p.faint).child(line)))
+            .child(v_flex().w(px(70.)).flex_shrink_0().items_end().font_family(mono).gap(px(3.))
+                .child(div().text_size(px(metrics::small())).text_color(if j.rss >= 2 * 1_073_741_824 { p.warning } else { p.text }).child(mb(j.rss)))
+                .child(div().text_size(px(metrics::caption())).text_color(p.faint).child(format!("{} CPU", fmt_cpu(j.cpu)))))
+            .child(h_flex().absolute().top_0().bottom_0().right(px(8.)).pl(px(18.)).gap(px(2.)).items_center()
+                .bg(linear_gradient(90., linear_color_stop(ground.opacity(0.), 0.), linear_color_stop(ground, 0.3)))
+                .opacity(0.).group_hover(group, |d| d.opacity(1.))
+                .child(super::view::hover_action(("job-stop", pid as usize), IconName::Square, "Stop", p,
+                    cx.listener(move |v, _, _, cx| { cx.stop_propagation(); v.stop_job(pid, cx); }))))
+    }
+
+    /// An opened watcher or check: its whole command, the terminal it was started from (a click goes there) and Stop.
+    fn job_detail(&self, j: &Job, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let pid = j.pid;
+        let mono = Self::mono(cx);
+        let processes = if j.procs.len() == 1 { "1 process".to_string() } else { format!("{} processes", j.procs.len()) };
+        let mut col = v_flex().w_full().px_2p5().pb_2p5().gap_2()
+            .child(div().w_full().h(px(1.)).bg(p.border.opacity(0.45)))
+            .child(div().id(("job-command", pid as usize)).truncate().text_size(px(metrics::caption())).text_color(p.faint).font_family(mono)
+                .tip(j.command.clone()).child(j.command.clone()))
+            .child(div().text_size(px(metrics::caption())).text_color(p.faint).child(format!("{processes} · PID {pid}")));
+        if let Some(session) = self.session_of(&j.ancestors, cx) {
+            let tab = session.tab;
+            col = col.child(h_flex().id(("job-session", pid as usize)).gap_1().items_center().cursor_pointer().text_size(px(metrics::caption())).text_color(p.muted).hover(|d| d.text_color(p.text))
+                .child(Icon::new(IconName::SquareTerminal).size(px(12.)))
+                .child(div().min_w_0().truncate().child(format!("Started from {}", session.title)))
+                .on_click(move |_, w, cx| Self::open_terminal(tab, w, cx)));
+        }
+        col.child(h_flex().items_center().gap_1().child(div().flex_1())
+            .child(super::view::ghost_button(format!("job-stop-{pid}"), "Stop", p).text_color(p.danger).on_click(cx.listener(move |v, _, _, cx| v.stop_job(pid, cx)))))
+    }
+
+    /// Checks that ended in the last ten minutes: green when they passed, red with their exit code when they failed
+    /// (known for commands typed in a Parcel terminal; one an agent ran was only seen to end).
+    fn finished_list(&self, items: &[servers::Finished], p: &Palette, cx: &App) -> Div {
+        let mono = Self::mono(cx);
+        let mut col = v_flex().w_full().gap(px(2.)).pt_1()
+            .child(div().px_1().pb_1().text_size(px(metrics::caption())).text_color(p.faint).child("Finished in the last 10 minutes"));
+        for (i, f) in items.iter().enumerate() {
+            let (dot, status) = match f.code { Some(0) => (p.success, "passed".to_string()), Some(c) => (p.danger, format!("exit {c}")), None => (p.muted, "finished".to_string()) };
+            let name = f.project.clone().unwrap_or_else(|| "Project".to_string());
+            col = col.child(h_flex().id(("finished", i)).w_full().flex_shrink_0().min_h(px(44.)).px_2p5().gap_2().items_center().rounded(px(8.)).bg(p.card)
+                .child(div().size(px(5.)).rounded_full().bg(dot).flex_shrink_0())
+                .child(v_flex().flex_1().min_w_0().gap(px(2.))
+                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
+                    .child(div().truncate().font_family(mono.clone()).text_size(px(metrics::caption())).text_color(p.faint).child(f.command.clone())))
+                .child(v_flex().flex_shrink_0().items_end().gap(px(2.))
+                    .child(div().text_size(px(metrics::small())).text_color(if f.code.is_some_and(|c| c != 0) { p.danger } else { p.muted }).child(status))
+                    .child(div().font_family(mono.clone()).text_size(px(metrics::caption())).text_color(p.faint).child(format!("{} · {}", took(f.secs), ago(f.ended.elapsed().as_secs()))))));
+        }
+        col
+    }
+
+    /// The programs using the most memory and CPU, their processes together (a browser, a language server), whether
+    /// or not they are development tools.
+    fn heavy_list(&self, p: &Palette, cx: &App) -> Div {
+        let mono = Self::mono(cx);
+        let mut list = v_flex().px(px(8.)).pb_2().gap(px(5.));
+        if self.snap.heavy.is_empty() {
+            return list.child(self.empty_state("Nothing to show yet", "The programs using the most memory and CPU show up here.", p));
+        }
+        list = list.child(div().px_1().text_size(px(metrics::caption())).text_color(p.faint).child("Using the most right now. 100% CPU is one logical core."));
+        let largest = self.snap.heavy.iter().map(|h| h.rss).max().unwrap_or(1).max(1);
+        for (i, h) in self.snap.heavy.iter().enumerate() {
+            let count = if h.count == 1 { "1 process".to_string() } else { format!("{} processes", h.count) };
+            list = list.child(h_flex().id(("heavy", i)).w_full().flex_shrink_0().h(px(48.)).px_2p5().gap_2().items_center().rounded(px(8.)).bg(p.card)
+                .child(v_flex().flex_1().min_w_0().gap(px(3.))
+                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(h.name.clone()))
+                    .child(div().text_size(px(metrics::caption())).text_color(p.faint).child(count)))
+                .child(div().w(px(56.)).flex_shrink_0().text_right().font_family(mono.clone()).text_size(px(metrics::small())).text_color(if h.cpu >= 50. { p.warning } else { p.muted }).child(fmt_cpu(h.cpu)))
+                .child(v_flex().w(px(70.)).flex_shrink_0().gap(px(3.)).items_end()
+                    .child(div().font_family(mono.clone()).text_size(px(metrics::small())).text_color(if h.rss >= 2 * 1_073_741_824 { p.warning } else { p.text }).child(mb(h.rss)))
+                    .child(div().w(px(40.)).h(px(2.)).rounded_full().bg(p.hover_strong)
+                        .child(div().h_full().w(relative((h.rss as f32 / largest as f32).clamp(0., 1.))).rounded_full().bg(p.muted.opacity(0.45))))));
+        }
+        list
     }
 
     fn server_row(&self, s: &Server, open: bool, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -584,6 +785,7 @@ impl ServersView {
             .child(h_flex().gap_1p5().items_center()
                 .child(div().size(px(5.)).rounded_full().bg(p.success).flex_shrink_0())
                 .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name))
+                .when(servers::forgotten(s.uptime, s.cpu), |d| d.child(Self::idle_pill(s.uptime, p)))
                 .child(div().font_family(Self::mono(cx)).text_size(px(metrics::caption())).text_color(p.muted)
                     .px_1p5().py(px(1.)).rounded(px(4.)).bg(p.hover).child(format!(":{port}"))))
             .child(div().truncate().text_size(px(metrics::caption())).text_color(p.faint).child(context)))
@@ -696,12 +898,14 @@ impl ServersView {
                         for (port, pid) in picked { if stopped.insert(pid) { v.stopping.insert(port); servers::stop(pid); } }
                         v.selected.clear(); v.cleaning = false; cx.notify();
                     })));
-        } else {
+        } else if self.tab == Tab::Servers {
             footer = footer
                 .child(metrics::button("servers-clean-up").subtle().label("Select servers").disabled(self.snap.servers.is_empty())
                     .on_click(cx.listener(|v, _, _, cx| { v.cleaning = true; v.selected.clear(); cx.notify(); })))
                 .child(div().flex_1())
                 .child(div().text_size(px(metrics::caption())).text_color(p.faint).child("Updated every 2s"));
+        } else {
+            footer = footer.child(div().flex_1()).child(div().text_size(px(metrics::caption())).text_color(p.faint).child("Updated every 2s"));
         }
         footer
     }

@@ -340,7 +340,7 @@ impl SettingsPage {
                 .child(row(true, "Set up Parcel", "Projects, servers, the look and your coding agents, step by step.",
                     small_button("open-setup".into(), "Open", p).on_click(cx.listener(|v, _, _, cx| { let _ = v.workspace.update(cx, |ws, cx| { ws.settings_page = None; ws.setup_open = true; cx.notify(); }); })), p))))
             .child(group("Menu bar", p).child(rows(p)
-                .child(row(true, "Show dev servers in the menu bar", "Ports, memory and uptime of local dev servers, one click away.",
+                .child(row(true, "Show dev processes in the menu bar", "Dev servers, watchers, running lint and test checks and the programs using the most memory, one click away.",
                     toggle("menu-bar-servers", s.menu_bar_servers, true, p, cx.listener(|v, _, w, cx| v.update(|s| s.menu_bar_servers = !s.menu_bar_servers, w, cx))), p))))
             // macOS only: the Mac stays awake with the lid closed while agents work (see awake.rs).
             .when(crate::awake::supported(), |d| d.child(group("Sleep", p).child(rows(p)

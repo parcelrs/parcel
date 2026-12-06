@@ -1,17 +1,18 @@
-//! Local dev servers: processes listening on TCP ports, with their project, memory, CPU and uptime.
-//! Uses `lsof` and `ps` on macOS and Linux, `netstat` and `tasklist` on Windows.
-use std::collections::HashMap;
+//! What is running for development on this computer: servers (processes listening on TCP ports), watchers (rebuild
+//! on every change, listen on nothing) and checks (lint, types, tests, builds: run once and end), each with its
+//! project, memory, CPU and uptime, and the programs that use the most memory or CPU. Checks that ended are
+//! remembered for a few minutes. Uses `lsof` and `ps` on macOS and Linux, `netstat` and `tasklist` on Windows
+//! (where only servers are found: the process list there has no command lines or folders).
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
 pub struct Proc { pub pid: u32, pub ppid: u32, pub rss: u64, pub cpu: f32, pub uptime: u64, pub name: String, /// Full command line ("pnpm dev", "node scripts/build.js").
     pub args: String, /// Depth in the server's process tree (0 = the command that started it).
     pub depth: usize }
-
-#[derive(Clone, Debug, Default)]
-#[allow(dead_code)] // read by the memory view, which is not wired up yet
-pub struct AppMem { pub name: String, pub rss: u64 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Server {
@@ -35,26 +36,69 @@ pub struct Server {
     pub ancestors: Vec<u32>,
 }
 
+/// A dev process that listens on no port.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// Rebuilds or reruns on every change and stays (`pnpm dev`, `tsc --watch`, `nodemon`).
+    #[default]
+    Watcher,
+    /// Runs once and ends: lint, types, tests, a build.
+    Check,
+}
+
+/// A watcher or a check: the command a person (or an agent) started, with everything it started in turn.
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)] // apps and the totals are measured for the memory view, which is not wired up yet
+pub struct Job {
+    pub kind: Kind,
+    /// The process the command started as ("pnpm verify"): stopping it stops the rest.
+    pub pid: u32,
+    /// The command line as it was run.
+    pub command: String,
+    pub project: String,
+    pub uptime: u64,
+    /// Memory and CPU of the command and everything it started.
+    pub rss: u64,
+    pub cpu: f32,
+    pub procs: Vec<Proc>,
+    /// Parent chain (closest first), used to find the terminal that started it.
+    pub ancestors: Vec<u32>,
+}
+
+/// The processes of one program (or app) together: what a browser or a language server costs as a whole.
+#[derive(Clone, Debug, Default)]
+pub struct Heavy { pub name: String, pub rss: u64, pub cpu: f32, pub count: usize }
+
+#[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub servers: Vec<Server>,
-    pub apps: Vec<AppMem>,
+    /// Watchers and checks.
+    pub jobs: Vec<Job>,
+    /// The programs using the most memory or CPU, memory first.
+    pub heavy: Vec<Heavy>,
     pub total_mem: u64,
-    pub free_mem: u64,
     pub used_mem: u64,
+    /// Of all cores together, 0–100.
     pub total_cpu: f32,
 }
 
 impl Snapshot {
-    /// Two ports of one command share a process tree: each process is counted once.
-    pub fn servers_mem(&self) -> u64 { self.unique_procs().map(|p| p.rss).sum() }
-    pub fn servers_cpu(&self) -> f32 { self.unique_procs().map(|p| p.cpu).sum() }
+    /// Everything listed (servers, watchers, checks): two commands may share a process tree, each process is counted once.
+    pub fn dev_mem(&self) -> u64 { self.unique_procs().map(|p| p.rss).sum() }
+    pub fn dev_cpu(&self) -> f32 { self.unique_procs().map(|p| p.cpu).sum() }
     fn unique_procs(&self) -> impl Iterator<Item = &Proc> {
-        let mut seen = std::collections::HashSet::new();
-        self.servers.iter().flat_map(|s| s.procs.iter()).filter(move |p| seen.insert(p.pid))
+        let mut seen = HashSet::new();
+        self.servers.iter().flat_map(|s| s.procs.iter()).chain(self.jobs.iter().flat_map(|j| j.procs.iter())).filter(move |p| seen.insert(p.pid))
     }
+    /// How many servers, watchers and checks are running.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let kind = |k: Kind| self.jobs.iter().filter(|j| j.kind == k).count();
+        (self.servers.len(), kind(Kind::Watcher), kind(Kind::Check))
+    }
+    pub fn running(&self) -> usize { let (s, w, c) = self.counts(); s + w + c }
 }
+
+/// Idle for good: up for half a day and using next to no CPU. Likely forgotten.
+pub fn forgotten(uptime: u64, cpu: f32) -> bool { uptime >= 12 * 3600 && cpu < 1. }
 
 fn run(cmd: &str, args: &[&str]) -> String {
     Command::new(cmd).args(args).stderr(std::process::Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
@@ -189,37 +233,346 @@ fn find_servers(listeners: Vec<(u16, u32, String)>, procs: &[Proc], cwds: &HashM
 /// One pass: about 30–60 ms on macOS, so it runs on a background thread.
 pub fn scan() -> Snapshot {
     let (listeners, procs) = if cfg!(windows) { scan_windows() } else { scan_unix() };
-    let cwds = cwds(&listeners.iter().map(|(_, pid, _)| *pid).collect::<Vec<_>>());
+    let candidates: Vec<(u32, Kind)> = procs.iter().filter_map(|p| classify(&p.args, &p.name).map(|k| (p.pid, k))).collect();
+    let listener_pids: Vec<u32> = listeners.iter().map(|(_, pid, _)| *pid).collect();
+    let cwds = read_cwds(&listener_pids, &candidates, &procs);
     let servers = find_servers(listeners, &procs, &cwds);
+    let server_pids: HashSet<u32> = servers.iter().flat_map(|s| s.procs.iter().map(|p| p.pid)).collect();
+    let jobs = find_jobs(&candidates, &procs, &cwds, &server_pids);
+    // A failed `ps` (an empty table) must not read as every check having ended.
+    if !procs.is_empty() { track(&jobs); }
     let (total_mem, free_mem) = memory();
     let used_mem = total_mem.saturating_sub(free_mem);
-    let servers_mem: u64 = servers.iter().map(|s| s.rss).sum();
-    let other_mem = used_mem.saturating_sub(servers_mem);
+    let cores = std::thread::available_parallelism().map(|n| n.get() as f32).unwrap_or(8.).max(1.);
+    let total_cpu = (procs.iter().map(|p| p.cpu).sum::<f32>() / cores).clamp(0., 100.);
+    Snapshot { servers, jobs, heavy: heaviest(&procs), total_mem, used_mem, total_cpu }
+}
 
-    let mut server_pids = std::collections::HashSet::new();
-    for s in &servers { for p in &s.procs { server_pids.insert(p.pid); } }
-    let mut app_map: HashMap<String, u64> = HashMap::new();
-    for p in &procs {
-        if server_pids.contains(&p.pid) || p.rss == 0 { continue; }
-        let src = if p.name.contains(".app/") { &p.name } else if p.args.contains(".app/") { &p.args } else { continue };
-        if let Some((before, _)) = src.split_once(".app/") {
-            if let Some(app_name) = before.rsplit('/').next().filter(|s| !s.is_empty()) {
-                *app_map.entry(app_name.to_string()).or_default() += p.rss;
+/// Working folders already read for processes that may be watchers or checks: pid → (command line, uptime when read,
+/// folder). A pid now held by another command (a different line, or a shorter uptime) is read again.
+static CWD_CACHE: Mutex<Option<HashMap<u32, (String, u64, PathBuf)>>> = Mutex::new(None);
+
+/// The working folders of the listeners (read every scan) and of the candidates (read once while they live), so a
+/// quiet scan runs no `lsof` for them.
+fn read_cwds(listeners: &[u32], candidates: &[(u32, Kind)], procs: &[Proc]) -> HashMap<u32, PathBuf> {
+    let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut need: Vec<u32> = listeners.to_vec();
+    let mut known: HashMap<u32, PathBuf> = HashMap::new();
+    {
+        let mut g = CWD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = g.get_or_insert_with(HashMap::new);
+        cache.retain(|pid, _| candidates.iter().any(|c| c.0 == *pid));
+        for (pid, _) in candidates {
+            let Some(p) = by_pid.get(pid) else { continue };
+            match cache.get(pid) {
+                Some((args, up, cwd)) if *args == p.args && p.uptime >= *up => { known.insert(*pid, cwd.clone()); }
+                _ => need.push(*pid),
             }
         }
     }
-    let mut apps: Vec<AppMem> = app_map.into_iter().filter(|(_, rss)| *rss >= 30 * 1_048_576).map(|(name, rss)| AppMem { name, rss }).collect();
-    apps.sort_by(|a, b| b.rss.cmp(&a.rss));
-    apps.truncate(5);
-    let top_sum: u64 = apps.iter().map(|a| a.rss).sum();
-    if top_sum > other_mem && top_sum > 0 {
-        for a in &mut apps { a.rss = (a.rss as u128 * other_mem as u128 / top_sum as u128) as u64; }
-    } else if other_mem > top_sum {
-        apps.push(AppMem { name: "Everything else".into(), rss: other_mem - top_sum });
+    need.sort_unstable();
+    need.dedup();
+    let mut read = cwds(&need);
+    {
+        let mut g = CWD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = g.get_or_insert_with(HashMap::new);
+        // A folder that could not be read is not remembered: it is tried again next time.
+        for (pid, _) in candidates {
+            if let (Some(p), Some(cwd)) = (by_pid.get(pid), read.get(pid)) { cache.insert(*pid, (p.args.clone(), p.uptime, cwd.clone())); }
+        }
     }
-    let cores = std::thread::available_parallelism().map(|n| n.get() as f32).unwrap_or(8.).max(1.);
-    let total_cpu = (procs.iter().map(|p| p.cpu).sum::<f32>() / cores).clamp(0., 100.);
-    Snapshot { servers, apps, total_mem, free_mem, used_mem, total_cpu }
+    read.extend(known);
+    read
+}
+
+/// The words of a command line that say what it is: lowercase, folders and extensions taken off the program and
+/// scripts, flags kept whole ("node /x/node_modules/.bin/vite --Host" → ["node", "vite", "--host"]).
+fn words(args: &str, name: &str) -> Vec<String> {
+    let line = if args.trim().is_empty() { name } else { args };
+    line.split_whitespace().take(32).map(|w| {
+        if w.starts_with('-') { return w.to_lowercase(); }
+        let base = Path::new(w).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_else(|| w.to_lowercase());
+        let base = base.trim_end_matches(".exe");
+        for ext in [".js", ".mjs", ".cjs", ".ts"] { if let Some(b) = base.strip_suffix(ext) { return b.to_string(); } }
+        base.to_string()
+    }).collect()
+}
+
+/// Programs that run another program or a script ("node vite.js", "python -m pytest").
+fn is_launcher(w: &str) -> bool {
+    matches!(w, "node" | "nodejs" | "deno" | "tsx" | "ts-node" | "npx" | "bunx" | "pnpx" | "python" | "python3" | "ruby" | "php")
+        || w.starts_with("python3.") || (w.starts_with("node") && w[4..].chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Build and check tools that can also watch (`--watch`, `watch`), beyond the programs `is_dev_tool` knows.
+const TOOLS: [&str; 22] = ["tsc", "eslint", "vitest", "jest", "webpack", "rollup", "esbuild", "sass", "tailwindcss", "parcel", "gulp", "tsx", "nodemon",
+    "vite", "next", "nuxt", "astro", "swc", "babel", "less", "stylus", "svelte-check"];
+
+/// What a script of package.json is by its name: `dev` and `watch` stay; `test`, `lint`, `build` and the like end.
+fn script_kind(script: &str) -> Option<Kind> {
+    let s = script.to_lowercase();
+    if s.contains("watch") { return Some(Kind::Watcher); }
+    match s.split(':').next().unwrap_or("") {
+        "dev" | "serve" | "start" | "develop" => Some(Kind::Watcher),
+        "test" | "tests" | "lint" | "typecheck" | "type-check" | "tsc" | "check" | "verify" | "ci" | "build" | "e2e" | "format" | "fmt" | "prettier"
+            | "coverage" | "spec" | "validate" | "compile" | "unit" | "integration" | "bench" => Some(Kind::Check),
+        _ => None,
+    }
+}
+
+/// What a command line is, when it is a dev process that listens on no port: a watcher that goes on rebuilding, or a
+/// check that runs once (lint, types, tests, builds). Nothing else is: editors' helpers, shells and daemons are not.
+fn classify(args: &str, name: &str) -> Option<Kind> { kind_of(&words(args, name)) }
+
+fn kind_of(w: &[String]) -> Option<Kind> {
+    let prog = w.first()?.as_str();
+    let watch_flag = w.iter().any(|x| x == "--watch" || x == "--watchall" || (x.starts_with("--watch=") && !x.ends_with("=false")));
+    // `cargo watch`, `tsx watch`, `gulp watch`, `parcel watch`: the word right after the program.
+    let watch_word = w.iter().skip(1).take(3).any(|x| x == "watch");
+    if (watch_flag || watch_word) && (is_dev_tool(prog) || is_launcher(prog) || TOOLS.contains(&prog)) { return Some(Kind::Watcher); }
+    // The tool: the program itself, or what a launcher runs (flags between them are skipped).
+    let mut i = 0;
+    while i < w.len() && is_launcher(&w[i]) { i += 1; while i < w.len() && w[i].starts_with('-') { i += 1; } }
+    let tool = w.get(i)?.as_str();
+    let rest = &w[i + 1..];
+    let sub = rest.iter().find(|x| !x.starts_with('-')).map(|s| s.as_str()).unwrap_or("");
+    let has = |f: &str| rest.iter().any(|x| x == f);
+    if has("-w") && matches!(tool, "tsc" | "rollup" | "webpack" | "tailwindcss" | "sass" | "esbuild") { return Some(Kind::Watcher); }
+    match tool {
+        "nodemon" | "watchexec" | "cargo-watch" => Some(Kind::Watcher),
+        // The helper other tools keep around, not a build.
+        "esbuild" if rest.iter().any(|x| x.starts_with("--service")) => None,
+        "pnpm" | "npm" | "yarn" | "bun" => {
+            // Flags that take a value ("--filter web test") are skipped with it.
+            let mut k = 0;
+            while k < rest.len() && rest[k].starts_with('-') { k += if matches!(rest[k].as_str(), "--filter" | "-f" | "--cwd" | "-c" | "--prefix" | "--workspace") { 2 } else { 1 }; }
+            let first = rest.get(k)?.as_str();
+            match first {
+                "exec" | "dlx" | "x" => kind_of(rest.get(k + 1..).unwrap_or(&[])),
+                "run" | "run-script" => rest.get(k + 1..).unwrap_or(&[]).iter().find(|x| !x.starts_with('-')).and_then(|s| script_kind(s)),
+                "test" | "t" | "tst" => Some(Kind::Check),
+                other => script_kind(other),
+            }
+        }
+        "tsc" | "vue-tsc" | "eslint" | "vitest" | "jest" | "mocha" | "ava" | "prettier" | "stylelint" | "biome" | "oxlint" | "svelte-check" | "xcodebuild" | "swiftc"
+            | "rustc" | "pytest" | "ruff" | "mypy" | "pyright" | "flake8" | "rubocop" | "rspec" | "phpunit" | "phpstan" | "psalm" | "gradle" | "gradlew" | "mvn" | "mvnw" => Some(Kind::Check),
+        "cargo" => matches!(sub, "build" | "b" | "check" | "c" | "test" | "t" | "clippy" | "fmt" | "nextest" | "bench" | "doc").then_some(Kind::Check),
+        "go" => matches!(sub, "test" | "build" | "vet").then_some(Kind::Check),
+        "swift" | "dotnet" => matches!(sub, "build" | "test" | "publish").then_some(Kind::Check),
+        "next" | "nuxt" | "astro" => matches!(sub, "build" | "lint" | "check").then_some(Kind::Check),
+        "vite" => (sub == "build").then_some(Kind::Check),
+        "playwright" => (sub == "test").then_some(Kind::Check),
+        "cypress" => (sub == "run").then_some(Kind::Check),
+        "turbo" | "nx" => matches!(sub, "run" | "build" | "test" | "lint").then_some(Kind::Check),
+        "parcel" => (sub == "build").then_some(Kind::Check),
+        // Bundlers and compilers run once unless they were told to watch (checked above); `webpack serve` is a server.
+        "webpack" | "rollup" | "esbuild" | "sass" | "tailwindcss" => (sub != "serve").then_some(Kind::Check),
+        _ => None,
+    }
+}
+
+/// The same for a line a person typed in a shell ("cd web && pnpm test"): any command of it that is a check.
+fn classify_line(line: &str) -> Option<Kind> {
+    line.split(['&', ';', '|']).find_map(|part| {
+        // Variables set in front ("CI=1 pnpm test") and `time` are not the command.
+        let part: Vec<&str> = part.split_whitespace().skip_while(|t| *t == "time" || (t.contains('=') && !t.starts_with('-'))).collect();
+        (!part.is_empty()).then(|| classify(&part.join(" "), "")).flatten()
+    })
+}
+
+/// Watchers and checks among the process table: each command appears once, as the process the user's shell (or an
+/// agent, or Parcel) started, with everything it started under it. Only those working in a project count, and
+/// not what already belongs to a server. `candidates` are the processes `classify` found. Pure over its inputs
+/// (apart from reading project folders), so it is tested on made-up tables.
+fn find_jobs(candidates: &[(u32, Kind)], procs: &[Proc], cwds: &HashMap<u32, PathBuf>, server_pids: &HashSet<u32>) -> Vec<Job> {
+    let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let parents = |pid: u32| -> Vec<u32> {
+        let mut out = vec![]; let mut cur = by_pid.get(&pid).map(|p| p.ppid);
+        while let Some(pp) = cur { if pp <= 1 || out.len() > 32 { break; } out.push(pp); cur = by_pid.get(&pp).map(|p| p.ppid); }
+        out
+    };
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for p in procs { children.entry(p.ppid).or_default().push(p.pid); }
+    // The command each candidate belongs to. The climb stops at the user's shell, an agent and Parcel: what they
+    // run is a command of its own, and they are not part of it.
+    let mut groups: Vec<(u32, Vec<(u32, Kind)>)> = vec![];
+    for &(pid, kind) in candidates {
+        let Some(me) = by_pid.get(&pid) else { continue };
+        if server_pids.contains(&pid) || is_agent(me) { continue; }
+        let ancestors = parents(pid);
+        let mut top = pid;
+        for (i, a) in ancestors.iter().enumerate() {
+            let Some(pr) = by_pid.get(a) else { break };
+            if is_system(&pr.name) || pr.name.contains(".app/") || is_agent(pr) || is_parcel(&pr.name) { break; }
+            if is_shell(&pr.name) {
+                let script_shell = ancestors.get(i + 1).and_then(|n| by_pid.get(n)).is_some_and(|n| is_dev_tool(&n.name) && !is_agent(n));
+                if !script_shell { break; }
+            }
+            top = *a;
+        }
+        if server_pids.contains(&top) { continue; }
+        match groups.iter_mut().find(|(t, _)| *t == top) { Some((_, members)) => members.push((pid, kind)), None => groups.push((top, vec![(pid, kind)])) }
+    }
+    let mut jobs = vec![];
+    for (top, members) in groups {
+        let Some(&root_proc) = by_pid.get(&top) else { continue };
+        let cwd = members.iter().find_map(|(pid, _)| cwds.get(pid)).cloned().filter(|c| c != Path::new("/"));
+        let Some((_, project)) = cwd.as_deref().and_then(project_of) else { continue };
+        // As the command reads ("pnpm verify"), else what it started: a watcher wins over a check.
+        let kind = classify(&root_proc.args, &root_proc.name)
+            .or_else(|| members.iter().map(|m| m.1).find(|k| *k == Kind::Watcher))
+            .or_else(|| members.first().map(|m| m.1)).unwrap_or(Kind::Check);
+        let mut tree = vec![]; let mut stack = vec![(top, 0usize)];
+        while let Some((p, depth)) = stack.pop() {
+            if let Some(proc_) = by_pid.get(&p) { let mut c = (*proc_).clone(); c.depth = depth; tree.push(c); }
+            if let Some(c) = children.get(&p) { let mut c = c.clone(); c.sort_by(|a, b| b.cmp(a)); stack.extend(c.into_iter().map(|k| (k, depth + 1))); }
+        }
+        jobs.push(Job {
+            kind, pid: top, project, uptime: root_proc.uptime,
+            command: if root_proc.args.is_empty() { root_proc.name.clone() } else { root_proc.args.clone() },
+            rss: tree.iter().map(|p| p.rss).sum(), cpu: tree.iter().map(|p| p.cpu).sum(), procs: tree, ancestors: parents(top),
+        });
+    }
+    // By project, the one started last first within it: rows stay where they are from one look to the next.
+    jobs.sort_by(|a, b| a.project.cmp(&b.project).then(a.uptime.cmp(&b.uptime)).then(a.pid.cmp(&b.pid)));
+    jobs
+}
+
+/// The package a script path lies in ("…/node_modules/@scope/pkg/bin/x.js" → "@scope/pkg").
+fn node_package(arg: &str) -> Option<String> {
+    let rest = arg.rsplit_once("node_modules/")?.1;
+    let mut parts = rest.split('/');
+    let first = parts.next().filter(|f| !f.is_empty())?;
+    if first.starts_with('@') { return Some(format!("{first}/{}", parts.next()?)); }
+    if first == ".bin" { return parts.next().map(|s| s.trim_end_matches(".js").to_string()); }
+    Some(first.to_string())
+}
+
+/// What a process counts as for "who uses the memory": its app ("Google Chrome"), the package a node script comes
+/// from ("chrome-devtools-mcp"), or the program.
+fn label_of(p: &Proc) -> String {
+    for s in [&p.name, &p.args] {
+        if let Some((before, _)) = s.split_once(".app/") {
+            if let Some(app) = before.rsplit('/').next().filter(|a| !a.is_empty()) { return app.to_string(); }
+        }
+    }
+    let base = Path::new(&p.name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.name.clone());
+    // Only a launcher hides what it runs: the command line is read for node, python… and for nothing else.
+    if !is_launcher(&base.to_lowercase()) { return base; }
+    if let Some(pkg) = p.args.split_whitespace().find_map(node_package) { return pkg; }
+    let w = words(&p.args, &p.name);
+    let mut i = 0;
+    while i < w.len() && is_launcher(&w[i]) { i += 1; while i < w.len() && w[i].starts_with('-') { i += 1; } }
+    w.get(i).or(w.first()).cloned().unwrap_or(base)
+}
+
+/// The programs using the most memory (six) and the busiest ones (four more), their processes together.
+fn heaviest(procs: &[Proc]) -> Vec<Heavy> {
+    let mut groups: HashMap<String, Heavy> = HashMap::new();
+    for p in procs {
+        if p.rss == 0 && p.cpu <= 0. { continue; }
+        let name = label_of(p);
+        let g = groups.entry(name.clone()).or_insert_with(|| Heavy { name, ..Default::default() });
+        g.rss += p.rss; g.cpu += p.cpu; g.count += 1;
+    }
+    let mut all: Vec<Heavy> = groups.into_values().collect();
+    all.sort_by(|a, b| b.rss.cmp(&a.rss).then(a.name.cmp(&b.name)));
+    let mut keep: Vec<Heavy> = all.iter().take(6).cloned().collect();
+    let mut hot: Vec<&Heavy> = all.iter().filter(|h| h.cpu >= 5.).collect();
+    hot.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+    for h in hot.into_iter().take(4) { if !keep.iter().any(|k| k.name == h.name) { keep.push(h.clone()); } }
+    keep.sort_by(|a, b| b.rss.cmp(&a.rss).then(a.name.cmp(&b.name)));
+    keep
+}
+
+/// A check that ended, as the list of finished ones shows it.
+#[derive(Clone, Debug)]
+pub struct Finished {
+    pub command: String,
+    pub project: Option<String>,
+    /// How long it ran.
+    pub secs: u64,
+    /// Its exit status, when a Parcel terminal's shell reported it. Seen only in the process table (an agent's
+    /// command): the table keeps no status, so None.
+    pub code: Option<i32>,
+    pub ended: Instant,
+}
+
+/// How long ended checks are listed.
+const KEEP: Duration = Duration::from_secs(10 * 60);
+
+/// What is known about checks coming and going: the scan sees them run and vanish; a Parcel terminal's shell says
+/// when a check it started begins and ends (with the exit status).
+#[derive(Default)]
+struct Tracker {
+    /// Checks the last scan saw: pid → (command, project, uptime then).
+    running: HashMap<u32, (String, Option<String>, u64)>,
+    /// Checks a terminal's shell started: terminal → (when, command, folder).
+    started: HashMap<String, (Instant, String, PathBuf)>,
+    finished: VecDeque<Finished>,
+}
+
+impl Tracker {
+    fn push(&mut self, f: Finished) {
+        self.finished.retain(|x| x.ended.elapsed() < KEEP);
+        self.finished.push_back(f);
+        while self.finished.len() > 30 { self.finished.pop_front(); }
+    }
+    /// The checks running now: any seen before and gone has ended.
+    fn seen(&mut self, checks: &[&Job]) {
+        let alive: HashSet<u32> = checks.iter().map(|j| j.pid).collect();
+        let gone: Vec<u32> = self.running.keys().filter(|p| !alive.contains(*p)).copied().collect();
+        for pid in gone {
+            if let Some((command, project, secs)) = self.running.remove(&pid) { self.push(Finished { command, project, secs, code: None, ended: Instant::now() }); }
+        }
+        for j in checks { self.running.insert(j.pid, (j.command.clone(), Some(j.project.clone()), j.uptime)); }
+    }
+}
+
+static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
+
+fn tracker() -> std::sync::MutexGuard<'static, Option<Tracker>> { TRACKER.lock().unwrap_or_else(|e| e.into_inner()) }
+
+fn track(jobs: &[Job]) {
+    let checks: Vec<&Job> = jobs.iter().filter(|j| j.kind == Kind::Check).collect();
+    tracker().get_or_insert_with(Tracker::default).seen(&checks);
+}
+
+/// A terminal's shell began `command` in `cwd` (hook event `shell_start`). Only checks are kept.
+pub fn command_started(terminal: &str, command: &str, cwd: &Path) {
+    if classify_line(command) != Some(Kind::Check) { return; }
+    let mut g = tracker();
+    let t = g.get_or_insert_with(Tracker::default);
+    t.started.retain(|_, (at, _, _)| at.elapsed() < Duration::from_secs(24 * 3600));
+    t.started.insert(terminal.to_string(), (Instant::now(), command.trim().to_string(), cwd.to_path_buf()));
+}
+
+/// The command that terminal started ended with `code` (hook event `shell_end`). Nothing if it wasn't a check.
+pub fn command_finished(terminal: &str, code: i32) {
+    let taken = tracker().as_mut().and_then(|t| t.started.remove(terminal));
+    let Some((at, command, cwd)) = taken else { return };
+    let project = project_of(&cwd).map(|(_, name)| name);
+    tracker().get_or_insert_with(Tracker::default).push(Finished { command, project, secs: at.elapsed().as_secs(), code: Some(code), ended: Instant::now() });
+}
+
+/// The checks that ended in the last ten minutes, the latest first.
+pub fn recent() -> Vec<Finished> {
+    let all: Vec<Finished> = tracker().as_ref().map(|t| t.finished.iter().filter(|f| f.ended.elapsed() < KEEP).cloned().collect()).unwrap_or_default();
+    merge_finished(all)
+}
+
+/// A check the process table showed and the same one a terminal's shell reported are one: the shell's has the status.
+fn merge_finished(mut all: Vec<Finished>) -> Vec<Finished> {
+    let same = |a: &str, b: &str| {
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (a, b) = (norm(a), norm(b));
+        a.contains(&b) || b.contains(&a)
+    };
+    let reported: Vec<Finished> = all.iter().filter(|f| f.code.is_some()).cloned().collect();
+    all.retain(|f| f.code.is_some() || !reported.iter().any(|r| same(&r.command, &f.command) && r.ended.max(f.ended).duration_since(r.ended.min(f.ended)) < Duration::from_secs(20)));
+    all.sort_by(|a, b| b.ended.cmp(&a.ended));
+    all.truncate(8);
+    all
 }
 
 /// (port, pid, executable path) for every listening TCP socket, and the process table.
@@ -403,6 +756,106 @@ mod tests {
         let procs = vec![proc(41, 1, "/usr/local/bin/syncthing", "syncthing")];
         assert!(find_servers(vec![(8384, 41, procs[0].name.clone())], &procs, &[(41, dir.clone())].into()).is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn kind(line: &str) -> Option<Kind> { classify(line, "") }
+
+    #[test]
+    fn tells_watchers_from_checks() {
+        assert_eq!(kind("node scripts/build-worker.mjs --dev --watch"), Some(Kind::Watcher));
+        assert_eq!(kind("pnpm dev"), Some(Kind::Watcher));
+        assert_eq!(kind("cargo watch -x check"), Some(Kind::Watcher));
+        assert_eq!(kind("tsc --watch --noEmit"), Some(Kind::Watcher));
+        assert_eq!(kind("vitest --watch"), Some(Kind::Watcher));
+        assert_eq!(kind("node /x/node_modules/typescript/bin/tsc --noEmit -p tsconfig.json"), Some(Kind::Check));
+        assert_eq!(kind("node --max-old-space-size=8192 /x/node_modules/typescript/lib/tsc.js --noEmit"), Some(Kind::Check));
+        assert_eq!(kind("pnpm verify"), Some(Kind::Check));
+        assert_eq!(kind("pnpm run lint:fix"), Some(Kind::Check));
+        assert_eq!(kind("pnpm --filter web test"), Some(Kind::Check));
+        assert_eq!(kind("pnpm exec vitest run"), Some(Kind::Check));
+        assert_eq!(kind("vitest run --watch=false"), Some(Kind::Check));
+        assert_eq!(kind("npx eslint ."), Some(Kind::Check));
+        assert_eq!(kind("cargo test --release"), Some(Kind::Check));
+        assert_eq!(kind("xcodebuild -scheme App build"), Some(Kind::Check));
+    }
+
+    #[test]
+    fn leaves_other_commands_alone() {
+        for line in ["git status", "zsh -l", "esbuild --service=0.19.12 --ping", "pnpm install", "cargo run", "node server.js", "vite", "tail -f /var/log/x", "watch ls",
+            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron --type=renderer"] {
+            assert_eq!(kind(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_typed_line_counts_when_any_command_of_it_is_a_check() {
+        assert_eq!(classify_line("cd web && CI=1 pnpm test"), Some(Kind::Check));
+        assert_eq!(classify_line("time cargo build --release"), Some(Kind::Check));
+        assert_eq!(classify_line("git push && ls"), None);
+        assert_eq!(classify_line("claude --resume"), None);
+    }
+
+    /// A check is one row, as the process the shell started, with what it started under it; a watcher next to it is
+    /// its own; whatever belongs to a server is not a job.
+    #[test]
+    fn a_check_is_one_row_started_by_the_shell_and_a_servers_tree_is_not_a_job() {
+        let dir = std::env::temp_dir().join(format!("parcel-jobs-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"shop-site"}"#).unwrap();
+        let procs = vec![
+            proc(874, 1, "/Applications/Parcel.app/Contents/MacOS/Parcel", "Parcel"),
+            proc(100, 874, "/bin/zsh", "-zsh"),
+            proc(200, 100, "pnpm", "pnpm verify"),
+            proc(201, 200, "sh", "sh -c tsc --noEmit && eslint ."),
+            proc(202, 201, "node", "node /x/node_modules/typescript/bin/tsc --noEmit"),
+            proc(300, 100, "node", "node scripts/build-worker.mjs --dev --watch"),
+        ];
+        let cwds: HashMap<u32, PathBuf> = [(202, dir.clone()), (300, dir.clone())].into();
+        let candidates = vec![(200, Kind::Check), (202, Kind::Check), (300, Kind::Watcher)];
+        let jobs = find_jobs(&candidates, &procs, &cwds, &HashSet::new());
+        assert_eq!(jobs.iter().map(|j| (j.pid, j.kind)).collect::<Vec<_>>(), [(200, Kind::Check), (300, Kind::Watcher)]);
+        assert_eq!(jobs[0].command, "pnpm verify");
+        assert_eq!(jobs[0].project, "shop-site");
+        assert_eq!(jobs[0].procs.iter().map(|p| p.pid).collect::<Vec<_>>(), [200, 201, 202]);
+        let servers: HashSet<u32> = [300].into();
+        assert_eq!(find_jobs(&candidates, &procs, &cwds, &servers).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn programs_are_counted_together() {
+        let chrome = "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)";
+        let mut a = proc(1, 0, chrome, chrome); a.rss = 300 << 20; a.cpu = 20.;
+        let mut b = proc(2, 0, chrome, chrome); b.rss = 200 << 20; b.cpu = 10.;
+        let mut c = proc(3, 0, "node", "node /Users/me/.npm/_npx/9a/node_modules/chrome-devtools-mcp/build/src/index.js"); c.rss = 100 << 20;
+        let mut d = proc(4, 0, "zsh", "-zsh"); d.rss = 0; d.cpu = 0.;
+        let heavy = heaviest(&[a, b, c, d]);
+        assert_eq!(heavy.iter().map(|h| (h.name.as_str(), h.count)).collect::<Vec<_>>(), [("Google Chrome", 2), ("chrome-devtools-mcp", 1)]);
+        assert_eq!(heavy[0].rss, 500 << 20);
+    }
+
+    #[test]
+    fn a_check_that_vanished_is_remembered_and_the_shells_report_wins() {
+        let job = |pid: u32, command: &str| Job { kind: Kind::Check, pid, command: command.into(), project: "web".into(), uptime: 12, ..Default::default() };
+        let mut t = Tracker::default();
+        let a = job(5, "pnpm lint");
+        t.seen(&[&a]);
+        assert!(t.finished.is_empty());
+        t.seen(&[]);
+        assert_eq!(t.finished.len(), 1);
+        assert_eq!((t.finished[0].command.as_str(), t.finished[0].secs, t.finished[0].code), ("pnpm lint", 12, None));
+        // The shell reported the same command with its status: one row, the shell's.
+        t.push(Finished { command: "cd web && pnpm lint".into(), project: Some("web".into()), secs: 13, code: Some(1), ended: Instant::now() });
+        let merged = merge_finished(t.finished.iter().cloned().collect());
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].code, Some(1));
+    }
+
+    #[test]
+    fn idle_means_half_a_day_up_and_no_cpu() {
+        assert!(forgotten(13 * 3600, 0.2));
+        assert!(!forgotten(13 * 3600, 3.));
+        assert!(!forgotten(3600, 0.));
     }
 
     #[test]

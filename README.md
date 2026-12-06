@@ -27,7 +27,7 @@ Write it, merge it, ship it. Parcel is one native home for your projects: the se
 - A phone companion through **your own relay** ([`relay/`](relay/README.md), set up on a server of yours), end-to-end encrypted: the key lives on your computer and phone only.
 
 **Around the work**
-- A project dashboard with the apps in each folder, their dev servers (start, stop, ports) and a menu-bar monitor of everything running.
+- A project dashboard with the apps in each folder, their dev servers (start, stop, ports) and a menu-bar monitor of everything running: dev servers, watchers, lint and test checks (with where they started and how they ended) and the programs using the most memory.
 - Workspaces; import projects from VS Code, Cursor, JetBrains, Zed, Sublime, SourceTree, Claude Code, Codex, Local, Herd, DDEV and other apps, or scan any folder. You pick what comes in.
 - Connections from Transmit, FileZilla, ForkLift, Cyberduck, WinSCP and `~/.ssh/config`.
 - Disk space and what developer tools left behind.

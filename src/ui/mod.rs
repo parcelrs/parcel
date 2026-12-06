@@ -4125,6 +4125,8 @@ impl Workspace {
                         term.ask = None;
                         term.last_command_exit = None;
                         if let Some(cmd) = ev.command.clone() {
+                            // A lint, test or build typed here: remembered with its exit status when it ends (the monitor's Checks).
+                            if ev.event == "shell_start" { crate::servers::command_started(&ev.terminal_id, &cmd, &term.cwd); }
                             term.active_command = Some(cmd);
                         }
                     }
@@ -4185,6 +4187,7 @@ impl Workspace {
                         term.active_tool = None;
                         if let Some(code) = ev.exit_code {
                             term.last_command_exit = Some(code);
+                            if ev.event == "shell_end" { crate::servers::command_finished(&ev.terminal_id, code); }
                         }
                         should_refresh = true;
                     }
