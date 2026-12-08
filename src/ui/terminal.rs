@@ -492,8 +492,9 @@ impl TerminalView {
     }
 
     fn copy(&self, cx: &mut App) -> bool {
-        if let Some(text) = self.term.lock().selection_to_string().filter(|s| !s.is_empty()) {
-            cx.write_to_clipboard(ClipboardItem::new_string(text)); true
+        let (text, cols) = { let term = self.term.lock(); (term.selection_to_string(), term.grid().columns()) };
+        if let Some(text) = text.filter(|s| !s.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(tidy_copied(&text, cols))); true
         } else { false }
     }
 
@@ -1161,9 +1162,77 @@ fn resolve_font_uncached(family: &str, cx: &App) -> Font {
     Font { family: primary.into(), fallbacks: Some(FontFallbacks::from_fonts(fallbacks)), ..Font::default() }
 }
 
+/// Text copied from a terminal. When it is a quoted block an agent drew (every line behind a bar down the left
+/// edge, `  ▎ like this`), the bars are dropped and the lines the program broke at the terminal's width are
+/// joined again, so what is pasted reads as the paragraph it was. Anything else (code, tables, command output)
+/// is copied exactly as it is.
+fn tidy_copied(text: &str, cols: usize) -> String {
+    const BARS: [char; 5] = ['▎', '▏', '▍', '▌', '┃'];
+    // Bytes of the bar with its indent and the space after it, when the line starts with one.
+    fn gutter(line: &str) -> Option<usize> {
+        let t = line.trim_start_matches(' ');
+        let rest = t.strip_prefix(BARS)?;
+        Some((line.len() - t.len()) + (t.len() - rest.len()) + usize::from(rest.starts_with(' ')))
+    }
+    // A line that starts something of its own (a list item, a heading, a code fence, an indented line) is never
+    // the continuation of the one above it.
+    fn starts_block(s: &str) -> bool {
+        let first = s.split_whitespace().next().unwrap_or("");
+        s.starts_with(char::is_whitespace) || matches!(first, "-" | "*" | "•" | "–" | ">" | "#" | "##" | "###") || first.starts_with("```")
+            || first.trim_end_matches(['.', ')']).parse::<u32>().is_ok() && first.ends_with(['.', ')'])
+    }
+    let lines: Vec<&str> = text.split('\n').map(str::trim_end).collect();
+    let bars: Vec<Option<usize>> = lines.iter().map(|l| gutter(l)).collect();
+    // A quoted block: the bar is on every line but, when the selection began inside the first, that one.
+    let quoted = bars.iter().any(Option::is_some)
+        && lines.iter().zip(&bars).enumerate().all(|(i, (l, b))| b.is_some() || l.is_empty() || i == 0);
+    if !quoted || cols == 0 { return text.to_string(); }
+    let body: Vec<&str> = lines.iter().zip(&bars).map(|(l, b)| b.map_or(*l, |n| &l[n..]).trim_end()).collect();
+    let width = |l: &str| l.chars().count();
+    let mut out: Vec<String> = vec![];
+    for (i, line) in body.iter().enumerate() {
+        // The row above was cut where this line's first word would not have fitted: this is its continuation.
+        // The first row is only a part of its row when the selection began inside it, so nothing joins to it.
+        let (before, first_word) = (lines[i.saturating_sub(1)], line.split_whitespace().next().map_or(0, width));
+        let carry = i > 0 && (i > 1 || bars[0].is_some()) && !line.is_empty() && !body[i - 1].is_empty()
+            && width(before) + 1 + first_word > cols && width(before) >= cols / 2 && !starts_block(line);
+        match out.last_mut() {
+            Some(last) if carry => { last.push(' '); last.push_str(line); }
+            _ => out.push((*line).to_string()),
+        }
+    }
+    out.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn a_quoted_block_loses_its_bar_and_its_breaks_at_the_terminals_width() {
+        let rows = ["  ▎ Evet, butona iki kez basılınca iki kayıt oluşuyordu. Düzelttim, artık kaydederken buton kilitleniyor, aynı",
+            "  ▎ giriş tekrar gelirse sistem uyarıyor. Cariyi zaten düzeltmişsiniz. Stokta 5 ürün düşülmemiş (ZB3996-2-38,",
+            "  ▎ ZB3996-2-44, VB2155-92-49, VB5011-4-42, VB5011-46), rafta kontrol edin."];
+        let cols = rows.iter().map(|r| r.chars().count()).max().unwrap() + 1;
+        assert_eq!(tidy_copied(&rows.join("\n"), cols),
+            "Evet, butona iki kez basılınca iki kayıt oluşuyordu. Düzelttim, artık kaydederken buton kilitleniyor, aynı giriş tekrar gelirse sistem uyarıyor. \
+Cariyi zaten düzeltmişsiniz. Stokta 5 ürün düşülmemiş (ZB3996-2-38, ZB3996-2-44, VB2155-92-49, VB5011-4-42, VB5011-46), rafta kontrol edin.");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_quoted_block_keeps_its_paragraphs_and_list_items() {
+        let text = "  ▎ Steps:\n  ▎ - one\n  ▎ - two\n  ▎\n  ▎ Done.";
+        assert_eq!(tidy_copied(text, 100), "Steps:\n- one\n- two\n\nDone.");
+        // The selection began inside the first row: its bar isn't there, and nothing is joined to it.
+        assert_eq!(tidy_copied("tion one\n  ▎ two", 10), "tion one\ntwo");
+    }
+
+    #[::core::prelude::v1::test]
+    fn other_text_is_copied_exactly() {
+        for text in ["fn main() {\n    run();\n}", "│ a │ b │\n│ c │ d │", "ls   \n\nfoo  ", "▎ one\ntwo"] {
+            assert_eq!(tidy_copied(text, 20), text);
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn block_elements_fill_their_cells() {
