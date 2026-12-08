@@ -5427,12 +5427,13 @@ fn load_projects(folders: &[PathBuf], names: &std::collections::BTreeMap<String,
     slots.into_iter().filter_map(|m| m.into_inner().ok().flatten()).collect()
 }
 
-/// Sorts a workspace's projects as it is set to (Manual leaves the folders' order; the hand-made order is put
-/// in place after, see `apply_project_order`).
+/// Sorts a workspace's projects as it is set to (Manual, "Order added", leaves the folders' order, which is the
+/// order they were added in; Own starts from it and the hand-made order is put in place after, see
+/// `apply_project_order`).
 fn sort_projects(projects: &mut [Project], sort: crate::store::SortMode, activity: &std::collections::BTreeMap<String, u64>) {
     use crate::store::SortMode;
     match sort {
-        SortMode::Manual => {}
+        SortMode::Manual | SortMode::Own => {}
         SortMode::Name => projects.sort_by_key(|p| p.name.to_lowercase()),
         SortMode::MostConnections => projects.sort_by(|a, b| b.connections.len().cmp(&a.connections.len())),
         SortMode::RecentActivity => {

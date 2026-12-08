@@ -1,6 +1,6 @@
 //! Reordering by dragging, the same way everywhere: take a row and the others make way as the pointer passes
 //! over them, gliding to their new places; let go and the order stays. Projects in the sidebar
-//! (the order is kept per workspace and switches the sort to Manual), connections (dropping on one in a
+//! (the order is kept per workspace and switches the sort to "My order"), connections (dropping on one in a
 //! group moves it into that group), the tabs of the tab row, and in Settings the workspaces and a workspace's
 //! folders.
 use super::*;
@@ -340,9 +340,10 @@ impl Workspace {
         self.state.ws_sort.get(&self.order_key()).copied().unwrap_or(self.state.sort)
     }
 
-    /// Puts the project order in place (Manual sort) after the list is rebuilt.
+    /// Puts the hand-made project order in place (the "My order" sort) after the list is rebuilt: projects it
+    /// doesn't list yet, such as one just added, come last in the order the folders were added.
     pub(crate) fn apply_project_order(&self, projects: &mut [Project]) {
-        if self.sort_mode() != crate::store::SortMode::Manual { return; }
+        if self.sort_mode() != crate::store::SortMode::Own { return; }
         let Some(order) = self.state.project_order.get(&self.order_key()) else { return };
         projects.sort_by_key(|p| order.iter().position(|k| k == &p.key).unwrap_or(usize::MAX));
     }
@@ -365,8 +366,8 @@ impl Workspace {
         let (Some(i), Some(j)) = (keys.iter().position(|k| k == from), keys.iter().position(|k| k == to)) else { return };
         let k = keys.remove(i);
         keys.insert(j, k);
-        // Manual in that workspace only.
-        self.state.ws_sort.insert(ws_key.to_string(), crate::store::SortMode::Manual);
+        // "My order" in that workspace only.
+        self.state.ws_sort.insert(ws_key.to_string(), crate::store::SortMode::Own);
         self.state.project_order.insert(ws_key.to_string(), keys);
         if current {
             let mut projects = std::mem::take(&mut self.projects);

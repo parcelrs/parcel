@@ -1354,7 +1354,10 @@ impl Workspace {
         let (left, top) = self.projects_menu_pos(180.);
         let mut menu = popup(p).id("projects-sort-menu").max_h((self.viewport_h.get() - top - px(20.)).max(px(0.))).overflow_y_scroll().top(top).left(left).w(self.popup_width(180.))
             .child(div().px_2().pt_1().pb_0p5().text_size(px((ui - 2.).max(10.))).text_color(p.faint).child("Sort by"));
-        for (i, (mode, label)) in [(SortMode::Manual, "Order added"), (SortMode::RecentActivity, "Last used"), (SortMode::Name, "Name"), (SortMode::MostConnections, "Most servers")].into_iter().enumerate() {
+        // "My order" is there once projects were dragged into an order of one's own (or while it is the sort).
+        let own = self.sort_mode() == SortMode::Own || self.state.project_order.get(&self.order_key()).is_some_and(|o| !o.is_empty());
+        let modes = [(SortMode::Manual, "Order added"), (SortMode::Own, "My order"), (SortMode::RecentActivity, "Last used"), (SortMode::Name, "Name"), (SortMode::MostConnections, "Most servers")];
+        for (i, (mode, label)) in modes.into_iter().filter(|(m, _)| *m != SortMode::Own || own).enumerate() {
             let on = self.sort_mode() == mode;
             menu = menu.child(h_flex().id(("sort", i)).h(px(metrics::menu_row())).px_1p5().gap_1p5().rounded(px(5.)).cursor_pointer().hover(|d| d.bg(p.hover))
                 .child(div().w(px(12.)).when(on, |d| d.child(Icon::new(IconName::Check).size(px(12.)).text_color(p.text))))

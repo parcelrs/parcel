@@ -263,8 +263,10 @@ pub struct WhatsNew { pub version: String, #[serde(default)] pub changes: Vec<cr
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct LocalWorkspace { pub id: String, pub name: String, pub folders: Vec<PathBuf>, #[serde(default)] pub icon: Option<String> }
 
+/// How a workspace's projects are listed. `Manual` is "Order added": the folders as they were added, new
+/// ones last. `Own` is the order made by dragging projects in the sidebar (`State::project_order`).
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub enum SortMode { RecentActivity, Name, MostConnections, #[default] Manual }
+pub enum SortMode { RecentActivity, Name, MostConnections, #[default] Manual, Own }
 
 /// Which projects the sidebar lists (the one selected always shows).
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -290,6 +292,8 @@ pub struct State { pub workspaces: Vec<LocalWorkspace>, pub sort: SortMode, pub 
     /// The sidebar's project order when sorted by hand, by workspace ("local:id", "" for the loose folders),
     /// as project keys: set by dragging projects.
     #[serde(default)] pub project_order: BTreeMap<String, Vec<String>>,
+    /// Hand-made orders that were kept under "Order added" were moved to their own sort once.
+    #[serde(default)] pub own_order_split: bool,
     /// Files opened last in each project, newest first, by project root: the Files tab's Recent section.
     #[serde(default)] pub recent_files: BTreeMap<String, Vec<String>>,
     /// Each account's limits when it was last in use, by "<tool>|<account>": (limits, seconds since the epoch).
@@ -349,7 +353,20 @@ impl State {
     pub fn load() -> Self {
         let mut s: Self = std::fs::read_to_string(dir().join("state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         if !s.activity_repaired { repair_activity(&mut s.activity, |root| claude_log_time(root)); s.activity_repaired = true; }
+        s.split_own_order();
         s
+    }
+
+    /// Dragging used to keep the hand-made order under "Order added", so that sort listed the last order dragged
+    /// instead of the order the folders were added in. A workspace that has such an order now has it as its own
+    /// sort ("My order"), and "Order added" lists the folders as added. Done once.
+    pub fn split_own_order(&mut self) {
+        if self.own_order_split { return; }
+        self.own_order_split = true;
+        let keys: Vec<String> = self.project_order.iter().filter(|(_, order)| !order.is_empty()).map(|(k, _)| k.clone()).collect();
+        for k in keys {
+            if self.ws_sort.get(&k).copied().unwrap_or(self.sort) == SortMode::Manual { self.ws_sort.insert(k, SortMode::Own); }
+        }
     }
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(dir());
@@ -423,6 +440,31 @@ fn iso_secs(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn a_hand_made_order_becomes_its_own_sort_once_and_order_added_stays_the_order_of_the_folders() {
+        let mut s = State::default();
+        s.project_order.insert("".into(), vec!["dir:/b".into(), "dir:/a".into()]);
+        s.project_order.insert("local:x".into(), vec!["dir:/c".into()]);
+        s.project_order.insert("local:empty".into(), vec![]);
+        s.ws_sort.insert("local:x".into(), SortMode::Manual);
+        s.ws_sort.insert("local:last".into(), SortMode::RecentActivity);
+        s.project_order.insert("local:last".into(), vec!["dir:/d".into()]);
+        s.split_own_order();
+        // Under the default (Manual) and under an explicit Manual, the order dragged is now "My order".
+        assert!(s.ws_sort.get("") == Some(&SortMode::Own) && s.ws_sort.get("local:x") == Some(&SortMode::Own));
+        // Another sort stays as chosen, an empty order changes nothing, and the order itself is kept.
+        assert!(s.ws_sort.get("local:last") == Some(&SortMode::RecentActivity) && !s.ws_sort.contains_key("local:empty"));
+        assert_eq!(s.project_order[""], ["dir:/b", "dir:/a"]);
+        // Choosing "Order added" afterwards is not undone at the next start.
+        s.ws_sort.insert("".into(), SortMode::Manual);
+        s.split_own_order();
+        assert!(s.ws_sort.get("") == Some(&SortMode::Manual));
+        // Files from before the sort existed still read.
+        let old: State = serde_json::from_str(r#"{"sort":"Manual","ws_sort":{"local:x":"Manual"}}"#).unwrap();
+        assert!(!old.own_order_split);
+    }
+
     #[test]
     fn a_saved_tab_keeps_its_wait_and_its_last_use_and_older_files_still_read() {
         // A session file written before these fields existed.
