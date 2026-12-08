@@ -3214,7 +3214,7 @@ impl Workspace {
         let own = |id: &u64| self.tab(*id).is_some_and(|t| self.tab_project(t, cx).as_ref() == Some(&key));
         let back = self.active_tab.filter(|id| visible.contains(id) && own(id))
             .or_else(|| self.last_tab.get(&format!("wt:{}", path.display())).copied().filter(|id| visible.contains(id)))
-            .or_else(|| visible.iter().copied().find(|id| own(id) && !matches!(self.tab(*id).map(|t| &t.kind), Some(TabKind::Home { .. }))));
+            .or_else(|| self.latest_used(visible.iter().copied().filter(|id| own(id) && !matches!(self.tab(*id).map(|t| &t.kind), Some(TabKind::Home { .. })))));
         match back {
             Some(id) => { self.welcome_open = false; self.settings_page = None; self.active_tab = Some(id); self.reveal_tab.set(true); }
             None => if let Some(name) = self.project_by_key(&key).map(|p| p.name.clone()) { self.open_home(path, name, cx); },
@@ -4378,10 +4378,20 @@ impl Workspace {
     /// its first. None when the project has no tab of its own.
     fn front_tab_of(&self, key: &str, visible: &[u64], cx: &App) -> Option<u64> {
         if let Some(id) = self.last_tab.get(key).copied().filter(|id| visible.contains(id)) { return Some(id); }
+        self.latest_used(visible.iter().copied().filter(|id| self.tab(*id).is_some_and(|t| self.tab_project(t, cx).as_deref() == Some(key))))
+    }
+
+    /// Where coming back to project `key` lands, however it is switched to (the sidebar, ⌥⌘↑↓, the deck's
+    /// shortcut, the welcome page, a worktree row): its tab that was in front last, else the one used most recently.
+    pub(crate) fn tab_to_return_to(&self, key: &String, cx: &App) -> Option<u64> {
+        let visible = self.tabs_of(Some(key), cx);
+        self.front_tab_of(key, &visible, cx)
+    }
+
+    /// The one of `ids` that was in front most recently; the first when none of them was seen this run.
+    fn latest_used(&self, ids: impl IntoIterator<Item = u64>) -> Option<u64> {
         let mut best: Option<u64> = None;
-        for id in visible.iter().copied().filter(|id| self.tab(*id).is_some_and(|t| self.tab_project(t, cx).as_deref() == Some(key))) {
-            if best.is_none_or(|b| self.tab_used.get(&id) > self.tab_used.get(&b)) { best = Some(id); }
-        }
+        for id in ids { if best.is_none_or(|b| self.tab_used.get(&id) > self.tab_used.get(&b)) { best = Some(id); } }
         best
     }
 
@@ -5643,7 +5653,9 @@ impl Workspace {
         self.activity_open = false;
         self.settings_page = None;
         if self.selected.as_ref() != Some(&key) { self.expanded.insert(key.clone()); self.selected = Some(key.clone()); self.branch_menu = None; self.refresh_project(cx); }
-        match tab {
+        // No tab asked for (the welcome page, a workspace switch): the project's own place, as when picking it in
+        // the sidebar; its page opens only when it has nothing open.
+        match tab.or_else(|| self.tab_to_return_to(&key, cx)) {
             Some(id) => { self.reveal_tab.set(true); self.activate_tab(id, cx); }
             None => { self.scan_deploys(root.clone(), cx); self.open_home(root, name, cx); }
         }
@@ -5698,7 +5710,8 @@ impl Workspace {
             (true, None) => cards.first(),
             (false, None) => cards.last(),
         }.filter(|c| self.selected.as_ref() != Some(&c.key)).cloned();
-        if let Some(c) = pick { self.deck_switch(c.key, c.tab, cx); }
+        // Cycling lands where the project was left, not on its most urgent session (⌥⌘↩ goes to those).
+        if let Some(c) = pick { let back = self.tab_to_return_to(&c.key, cx).or(c.tab); self.deck_switch(c.key, back, cx); }
     }
 
     /// Every terminal tab and running command, across projects, for the title bar's activity list.
