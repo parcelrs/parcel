@@ -34,6 +34,7 @@ pub(crate) fn agent_name(agent: &str) -> String {
     match cmd {
         "claude" => "Claude Code", "codex" => "Codex", "agy" | "antigravity" => "Antigravity",
         "opencode" => "OpenCode", "cursor-agent" => "Cursor", "droid" => "Droid", "kiro-cli" => "Kiro", "copilot" => "Copilot",
+        "kimi" => "Kimi", "grok" => "Grok", "qwen" => "Qwen", "hermes" => "Hermes",
         other => other,
     }.to_string()
 }
