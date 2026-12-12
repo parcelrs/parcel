@@ -374,7 +374,10 @@ impl Workspace {
                 let toggle_key = format!("{tool}|{profile}");
                 block = block.child(h_flex().id(("account-row", i)).px_2p5().py(px(6.)).gap_2().items_start().when(i > 0, |d| d.border_t_1().border_color(p.border))
                     .when(!active && !switching, |d| d.cursor_pointer().hover(|d| d.bg(p.hover_strong)).tip("Switch to this account"))
-                    .child(div().pt(px(1.)).child(Icon::new(IconName::UserRound).size(px(13.)).text_color(if active { p.text } else { p.icon })))
+                    // The account in use is marked by its own icon (a person with a check, a spinner while switching), so the
+                    // right end keeps only the chevron.
+                    .child(div().pt(px(1.)).child(if active && switching { icons::spinner(13., p.muted).into_any_element() }
+                        else { Icon::new(if active { IconName::UserRoundCheck } else { IconName::UserRound }).size(px(13.)).text_color(if active { p.text } else { p.icon }).into_any_element() }))
                     .child(v_flex().flex_1().min_w_0().gap(px(1.))
                         .child(h_flex().gap_1p5().min_w_0()
                             .child(div().flex_shrink_0().text_size(px(ui - 1.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(s.profile.clone()))
@@ -383,11 +386,8 @@ impl Workspace {
                         .when(open, |d| d.child(v_flex().pt(px(3.)).gap(px(1.)).children(details.into_iter().map(|(k, v)| h_flex().gap_2().items_start().text_size(px(ui - 2.))
                             .child(div().flex_shrink_0().w(px(64.)).text_color(p.faint).child(k))
                             .child(div().flex_1().min_w_0().text_color(p.muted).child(v)))))))
-                    .child(h_flex().flex_shrink_0().gap(px(2.)).items_start()
-                        .child(super::view::hover_action(("account-more", i), if open { IconName::ChevronDown } else { IconName::ChevronRight }, if open { "Hide details" } else { "Details" }, p,
-                            cx.listener(move |ws, _, _, cx| { cx.stop_propagation(); if !ws.accounts_open.remove(&toggle_key) { ws.accounts_open.insert(toggle_key.clone()); } cx.notify(); })))
-                        .child(div().w(px(12.)).pt(px(4.)).child(if active && switching { icons::spinner(12., p.muted).into_any_element() }
-                            else if active { Icon::new(IconName::Check).size(px(12.)).text_color(p.text).into_any_element() } else { div().into_any_element() })))
+                    .child(super::view::hover_action(("account-more", i), if open { IconName::ChevronDown } else { IconName::ChevronRight }, if open { "Hide details" } else { "Details" }, p,
+                        cx.listener(move |ws, _, _, cx| { cx.stop_propagation(); if !ws.accounts_open.remove(&toggle_key) { ws.accounts_open.insert(toggle_key.clone()); } cx.notify(); })))
                     .when(!active && !switching, |d| d.on_click(cx.listener(move |ws, _, _, cx| ws.switch_account(tool.clone(), profile.clone(), cx)))));
             }
             let auto = self.state.settings.auto_switch_accounts;
