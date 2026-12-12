@@ -363,6 +363,15 @@ impl Workspace {
                     line = line.child(div().flex_shrink_0().text_color(c).child(t));
                 }
                 let (tool, profile, active) = (acc.tool.clone(), s.profile.clone(), s.active);
+                // Opened with the chevron: the account in full (the row cuts it), when each limit resets, how fresh.
+                let open = self.accounts_open.contains(&format!("{tool}|{profile}"));
+                let mut details: Vec<(&'static str, String)> = vec![("Account", s.account.clone())];
+                if let Some(u) = &usage {
+                    if let Some(t) = u.five_hour_resets_at.as_deref().and_then(crate::usage::parse_time).filter(|t| *t > now) { details.push(("5-hour limit", format!("resets {}", clock(t)))); }
+                    if let Some(t) = u.week_resets.filter(|t| *t > now) { details.push(("Week", format!("resets {}", clock(t)))); }
+                }
+                details.push(("Read", if live { "just now".to_string() } else { s.as_of.map(ago).unwrap_or_else(|| "not yet".to_string()) }));
+                let toggle_key = format!("{tool}|{profile}");
                 block = block.child(h_flex().id(("account-row", i)).px_2p5().py(px(6.)).gap_2().items_start().when(i > 0, |d| d.border_t_1().border_color(p.border))
                     .when(!active && !switching, |d| d.cursor_pointer().hover(|d| d.bg(p.hover_strong)).tip("Switch to this account"))
                     .child(div().pt(px(1.)).child(Icon::new(IconName::UserRound).size(px(13.)).text_color(if active { p.text } else { p.icon })))
@@ -370,9 +379,15 @@ impl Workspace {
                         .child(h_flex().gap_1p5().min_w_0()
                             .child(div().flex_shrink_0().text_size(px(ui - 1.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(s.profile.clone()))
                             .child(div().min_w_0().truncate().text_size(px(ui - 1.5)).text_color(p.muted).child(s.account.clone())))
-                        .child(line))
-                    .child(div().flex_shrink_0().pt(px(1.)).child(if active && switching { icons::spinner(12., p.muted).into_any_element() }
-                        else if active { Icon::new(IconName::Check).size(px(12.)).text_color(p.text).into_any_element() } else { div().into_any_element() }))
+                        .child(line)
+                        .when(open, |d| d.child(v_flex().pt(px(3.)).gap(px(1.)).children(details.into_iter().map(|(k, v)| h_flex().gap_2().items_start().text_size(px(ui - 2.))
+                            .child(div().flex_shrink_0().w(px(64.)).text_color(p.faint).child(k))
+                            .child(div().flex_1().min_w_0().text_color(p.muted).child(v)))))))
+                    .child(h_flex().flex_shrink_0().gap(px(2.)).items_start()
+                        .child(super::view::hover_action(("account-more", i), if open { IconName::ChevronDown } else { IconName::ChevronRight }, if open { "Hide details" } else { "Details" }, p,
+                            cx.listener(move |ws, _, _, cx| { cx.stop_propagation(); if !ws.accounts_open.remove(&toggle_key) { ws.accounts_open.insert(toggle_key.clone()); } cx.notify(); })))
+                        .child(div().w(px(12.)).pt(px(4.)).child(if active && switching { icons::spinner(12., p.muted).into_any_element() }
+                            else if active { Icon::new(IconName::Check).size(px(12.)).text_color(p.text).into_any_element() } else { div().into_any_element() })))
                     .when(!active && !switching, |d| d.on_click(cx.listener(move |ws, _, _, cx| ws.switch_account(tool.clone(), profile.clone(), cx)))));
             }
             let auto = self.state.settings.auto_switch_accounts;
