@@ -18,9 +18,20 @@ pub struct Saved {
 pub struct Usage { #[serde(default)] pub five_hour_percent: Option<f64>, #[serde(default)] pub five_hour_resets_at: Option<String>, #[serde(default)] pub week_percent: Option<f64>,
     /// When the weekly window resets (seconds since 1970): aisw doesn't say, Parcel adds it from the provider's
     /// own limits while the account is in use, so an account not used since shows its week as unused once it has reset.
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub week_resets: Option<i64> }
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub week_resets: Option<i64>,
+    /// The same as aisw reports it (an ISO time), from the versions that do; read once into `week_resets`.
+    #[serde(default, skip_serializing)] pub week_resets_at: Option<String> }
 
 impl Usage {
+    /// With the weekly reset filled in: what aisw reports, else the provider's own limits (`provider`), else the
+    /// one known before while it is still ahead.
+    pub fn with_week_reset(mut self, provider: Option<i64>, remembered: Option<i64>, now: i64) -> Usage {
+        self.week_resets = self.week_resets_at.as_deref().and_then(crate::usage::parse_time)
+            .or(provider)
+            .or(remembered.filter(|t| *t > now));
+        self
+    }
+
     /// As it stands at `now`: a window whose reset has passed counts as unused.
     pub fn at(&self, now: i64) -> Usage {
         let mut u = self.clone();
@@ -63,9 +74,13 @@ fn binary() -> Option<PathBuf> {
 pub fn available() -> bool { binary().is_some() }
 
 /// Every tool with a saved account. Blocking (aisw asks the providers for limits): call it off the main thread.
-pub fn status() -> Vec<ToolAccounts> {
+/// `saved`: also the limits of the accounts not in use (`--saved`, in the versions of aisw that have it: it asks
+/// the provider once for each of them, so not as often as the plain status).
+pub fn status(saved: bool) -> Vec<ToolAccounts> {
     let Some(bin) = binary() else { return vec![] };
-    let Ok(out) = Command::new(bin).args(["status", "--json"]).stdin(Stdio::null()).stderr(Stdio::null()).output() else { return vec![] };
+    let mut args = vec!["status", "--json"];
+    if saved { args.push("--saved"); }
+    let Ok(out) = Command::new(bin).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output() else { return vec![] };
     serde_json::from_slice::<Vec<ToolAccounts>>(&out.stdout).unwrap_or_default().into_iter().filter(|t| !t.saved.is_empty()).collect()
 }
 
@@ -96,5 +111,29 @@ mod tests {
         assert_eq!(shown_usage(true, None, None), (None, false));
         // Another account never takes the live limits, which are the account in use's.
         assert_eq!(shown_usage(false, Some(&now), Some(&old)), (Some(old), false));
+    }
+
+    #[test]
+    fn what_aisw_says_of_the_week_reset_comes_first_and_older_versions_still_read() {
+        let now = 1_796_000_000;
+        // A version of aisw that reports the weekly reset and the limits of the accounts not in use.
+        let new: Vec<ToolAccounts> = serde_json::from_str(r#"[{"tool":"claude","account":"a","saved":[
+            {"profile":"p","account":"a","active":true},
+            {"profile":"q","account":"b","usage":{"five_hour_percent":6,"week_percent":69,"week_resets_at":"2026-12-17T11:00:00Z"}}]}]"#).unwrap();
+        let u = new[0].saved[1].usage.clone().unwrap();
+        assert!(u.week_percent == Some(69.) && new[0].saved[0].usage.is_none());
+        let reset = crate::usage::parse_time("2026-12-17T11:00:00Z");
+        assert!(reset.is_some());
+        // aisw's time wins over the provider's and over the one remembered; with none, the provider's, then the remembered one if still ahead.
+        assert_eq!(u.clone().with_week_reset(Some(5), Some(7), now).week_resets, reset);
+        let plain = usage(1.);
+        assert_eq!(plain.clone().with_week_reset(Some(5), Some(7), now).week_resets, Some(5));
+        assert_eq!(plain.clone().with_week_reset(None, Some(now + 10), now).week_resets, Some(now + 10));
+        assert_eq!(plain.with_week_reset(None, Some(now - 10), now).week_resets, None);
+        // The time aisw gave is read once: it isn't written to the state or sent to the phone.
+        assert!(!serde_json::to_string(&u).unwrap().contains("week_resets_at"));
+        // Older aisw: neither field.
+        let old: Vec<ToolAccounts> = serde_json::from_str(r#"[{"tool":"claude","account":"a","usage":{"five_hour_percent":3,"week_percent":69},"saved":[{"profile":"p","account":"a","active":true}]}]"#).unwrap();
+        assert!(old[0].usage.as_ref().unwrap().week_resets_at.is_none() && old[0].saved[0].usage.is_none());
     }
 }

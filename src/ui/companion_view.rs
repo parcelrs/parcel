@@ -304,10 +304,14 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn refresh_accounts(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_accounts(&mut self, cx: &mut Context<Self>) { self.refresh_accounts_with(false, cx); }
+
+    /// `saved`: also reads the limits of the accounts not in use (once at launch and now and then; each costs a
+    /// request to the provider).
+    pub(crate) fn refresh_accounts_with(&mut self, saved: bool, cx: &mut Context<Self>) {
         if !crate::accounts::available() { return; }
         cx.spawn(async move |this, cx| {
-            let list = cx.background_spawn(async { crate::accounts::status() }).await;
+            let list = cx.background_spawn(async move { crate::accounts::status(saved) }).await;
             let _ = this.update(cx, |ws, cx| {
                 // Remember each account's limits while it is the one in use, and give every saved account the
                 // last ones known, so switching can be chosen by what is left.
@@ -315,6 +319,14 @@ impl Workspace {
                 let mut list = list;
                 let mut changed = false;
                 for t in &list {
+                    // The accounts not in use whose limits aisw read itself just now (`--saved`).
+                    for s in t.saved.iter().filter(|s| !s.active && !s.account.is_empty()) {
+                        let Some(u) = &s.usage else { continue };
+                        let key = format!("{}|{}", t.tool, s.account);
+                        let remembered = ws.state.account_limits.get(&key).and_then(|(old, _)| old.week_resets);
+                        ws.state.account_limits.insert(key, (u.clone().with_week_reset(None, remembered, now as i64), now));
+                        changed = true;
+                    }
                     if let (Some(u), false) = (&t.usage, t.account.is_empty()) {
                         let key = format!("{}|{}", t.tool, t.account);
                         // The weekly reset from the provider's own limits (this account is the one in use), else
@@ -324,9 +336,8 @@ impl Workspace {
                             _ => None,
                         };
                         let week = limits.and_then(|l| l.iter().filter(|l| l.window.is_some_and(|w| w >= 6 * 86_400) || l.label.to_lowercase().contains("week")).find_map(|l| l.resets_at));
-                        let mut u = u.clone();
-                        u.week_resets = week.or_else(|| ws.state.account_limits.get(&key).and_then(|(old, _)| old.week_resets).filter(|t| *t > now as i64));
-                        ws.state.account_limits.insert(key, (u, now));
+                        let remembered = ws.state.account_limits.get(&key).and_then(|(old, _)| old.week_resets);
+                        ws.state.account_limits.insert(key, (u.clone().with_week_reset(week, remembered, now as i64), now));
                         changed = true;
                     }
                 }

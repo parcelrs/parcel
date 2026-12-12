@@ -1106,13 +1106,16 @@ impl Workspace {
         this.focus.focus(window, cx);
         this.start_notifications(window, cx);
         if !secondary { this.start_companion(cx); }
-        this.refresh_accounts(cx);
+        this.refresh_accounts_with(true, cx);
         // Accounts and their limits again every two minutes: what is left shows, and the automatic switch
-        // (when on) sees a limit coming.
+        // (when on) sees a limit coming. Every fifth time (ten minutes) the limits of the accounts not in use
+        // are read too, which is a request to the provider for each of them.
         cx.spawn(async move |this, cx| {
+            let mut round = 0u32;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(120)).await;
-                if this.update(cx, |ws, cx| ws.refresh_accounts(cx)).is_err() { break; }
+                round += 1;
+                if this.update(cx, |ws, cx| ws.refresh_accounts_with(round % 5 == 0, cx)).is_err() { break; }
             }
         }).detach();
         // Nothing here yet, but workspaces imported from other apps before are read again: they come in by
