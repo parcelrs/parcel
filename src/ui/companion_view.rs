@@ -330,8 +330,11 @@ impl Workspace {
                         ws.state.account_limits.insert(key, (u.clone().with_week_reset(None, remembered, now as i64), now));
                         changed = true;
                     }
-                    if let (Some(u), false) = (&t.usage, t.account.is_empty()) {
-                        let key = format!("{}|{}", t.tool, t.account);
+                    // Keyed like the rows that read it back: by the saved account's own label, which isn't always the one the
+                    // tool reports for itself (Codex reports "· Free" for an account it saved as "· Plus").
+                    let account = t.saved.iter().find(|s| s.active).map(|s| s.account.as_str()).unwrap_or(&t.account);
+                    if let (Some(u), false) = (&t.usage, account.is_empty()) {
+                        let key = format!("{}|{}", t.tool, account);
                         // The weekly reset from the provider's own limits (this account is the one in use), else
                         // the one known before for it.
                         let limits = match t.tool.as_str() {
