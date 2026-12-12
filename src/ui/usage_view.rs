@@ -399,7 +399,9 @@ impl Workspace {
             col = col.child(block);
         }
         if key == "claude" {
-            return col.child(note("Claude's plan limits aren't shown: Parcel never uses Claude Code's sign-in. Spend comes from Claude Code's own logs.".into())).into_any_element();
+            // With accounts above, their limits are there (aisw reads them); Parcel itself never uses the sign-in.
+            let read_by_aisw = self.accounts.iter().any(|a| a.tool == "claude" && !a.saved.is_empty());
+            return col.child(note(if read_by_aisw { "Limits come from aisw. Parcel never uses Claude Code's sign-in. Spend comes from Claude Code's own logs." } else { "Claude's plan limits aren't shown: Parcel never uses Claude Code's sign-in. Spend comes from Claude Code's own logs." }.into())).into_any_element();
         }
         if list.is_empty() { return col.child(note("No limits reported for this account.".into())).into_any_element(); }
 
@@ -452,10 +454,19 @@ impl Workspace {
         for (i, (key, name, limits)) in self.limit_providers(usage).into_iter().enumerate() {
             let chosen = (self.usage_provider == 1) == (key == "codex");
             let b = binding(&limits).cloned();
-            let left = b.as_ref().map(|b| (100. - b.used).clamp(0., 100.));
+            // Every window reported has started over since: nothing is used (the same as the rows count it).
+            let started_over = b.is_none() && !limits.is_empty();
+            let left = if started_over { Some(100.) } else { b.as_ref().map(|b| (100. - b.used).clamp(0., 100.)) };
             let color = left.map(|l| self.left_color(l, p)).unwrap_or(p.muted);
+            // Claude's limits aren't read by Parcel: aisw reads them for the account in use, when it is there.
+            let claude = self.accounts.iter().find(|a| a.tool == "claude" && !a.saved.is_empty());
             let sub = match &b { Some(b) => format!("{}{}", b.label.split(" · ").next().unwrap_or_default(), b.resets_at.map(|t| format!(", until {}", clock(t))).unwrap_or_default()),
-                None if key == "claude" => "Plan limits aren't shown".into(), None => "No limits reported".into() };
+                None if started_over => "Limits have reset".into(),
+                None if key == "claude" => match claude {
+                    Some(a) => a.usage.as_ref().map(|u| u.at(now_secs()).summary()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Limits can't be read right now".into()),
+                    None => "Plan limits aren't shown".into(),
+                },
+                None => "No limits reported".into() };
             list = list.child(h_flex().id(("account", i)).px_2().py_2().gap_3().rounded(px(8.)).cursor_pointer().when(chosen, |d| d.bg(p.hover)).hover(|d| d.bg(p.hover_strong))
                 .child(cli_icons::tool_icon(key, 22., p))
                 .child(v_flex().flex_1().min_w_0()
@@ -468,7 +479,8 @@ impl Workspace {
         }
         // Antigravity: who is signed in; it reports its limit only once it is reached, with when it resets.
         if let Some(a) = &usage.agy {
-            let (sub, warn) = match a.resets_at { Some(t) => (format!("Limit reached, until {}", clock(t)), true), None => ("No limits reported".to_string(), false) };
+            // Read at the last scan: once the reset has passed the limit is over, whatever the scan said.
+            let (sub, warn) = match a.resets_at.filter(|t| *t > now_secs()) { Some(t) => (format!("Limit reached, until {}", clock(t)), true), None => ("No limits reported".to_string(), false) };
             list = list.child(h_flex().id("account-agy").px_2().py_2().gap_3().rounded(px(8.))
                 .child(cli_icons::tool_icon("agy", 22., p))
                 .child(v_flex().flex_1().min_w_0()

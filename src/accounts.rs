@@ -32,6 +32,14 @@ impl Usage {
         self
     }
 
+    /// "5h 13% used · week 70%", for a line with no room for more.
+    pub fn summary(&self) -> String {
+        let mut parts = vec![];
+        if let Some(f) = self.five_hour_percent { parts.push(format!("5h {}% used", f.round() as i64)); }
+        if let Some(w) = self.week_percent { parts.push(format!("week {}%", w.round() as i64)); }
+        parts.join(" · ")
+    }
+
     /// As it stands at `now`: a window whose reset has passed counts as unused.
     pub fn at(&self, now: i64) -> Usage {
         let mut u = self.clone();
@@ -111,6 +119,13 @@ mod tests {
         assert_eq!(shown_usage(true, None, None), (None, false));
         // Another account never takes the live limits, which are the account in use's.
         assert_eq!(shown_usage(false, Some(&now), Some(&old)), (Some(old), false));
+    }
+
+    #[test]
+    fn limits_read_as_one_short_line() {
+        assert_eq!(Usage { five_hour_percent: Some(12.6), week_percent: Some(70.), ..Default::default() }.summary(), "5h 13% used · week 70%");
+        assert_eq!(Usage { week_percent: Some(4.), ..Default::default() }.summary(), "week 4%");
+        assert_eq!(Usage::default().summary(), "");
     }
 
     #[test]
