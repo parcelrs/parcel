@@ -640,12 +640,17 @@ impl Workspace {
         let tabs_seg = metrics::segmented_wide("usage-tab", &["Spend", "Limits"], tab, ui - 1., p, window, cx,
             move |i, _, cx| { let _ = this_tab.update(cx, |ws, cx| { ws.usage_tab = i; cx.notify(); }); });
         // The tabs, a refresh beside them, and a frame clock while the charts grow in.
-        let reading = self.usage_refreshing;
+        let reading = self.usage_refreshing || self.accounts_asked;
         let tabs_seg = h_flex().gap_1p5()
             .child(div().flex_1().min_w_0().child(tabs_seg))
             .child(div().id("usage-refresh").size(px(26.)).flex().flex_shrink_0().items_center().justify_center().rounded(px(7.)).cursor_pointer().hover(|d| d.bg(p.hover)).tip_anyway("Read again")
                 .child(if reading { icons::spinner(12., p.icon).into_any_element() } else { Icon::new(IconName::RefreshCw).size(px(13.)).text_color(p.icon).into_any_element() })
-                .on_click(cx.listener(|ws, _, _, cx| { ws.usage_anim.set((u64::MAX, std::time::Instant::now())); ws.refresh_usage(cx); })))
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.usage_anim.set((u64::MAX, std::time::Instant::now()));
+                    ws.refresh_usage(cx);
+                    // The accounts' limits too, the ones not in use included (a request to the provider for each).
+                    if crate::accounts::available() && !ws.accounts_refreshing { ws.accounts_asked = true; ws.refresh_accounts_with(true, cx); }
+                })))
             .child(canvas(|_, _, _| {}, move |_, _, window, _| if grow < 1. { window.request_animation_frame(); }).size_0());
         if tab == 1 {
             let limits = self.render_limits(&usage, grow, p, window, cx);

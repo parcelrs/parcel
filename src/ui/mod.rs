@@ -602,6 +602,9 @@ pub struct Workspace {
     /// charts grow in from then. And a refresh under way.
     pub(crate) usage_anim: std::cell::Cell<(u64, std::time::Instant)>,
     pub(crate) usage_refreshing: bool,
+    /// The accounts are being read (one read at a time), and the refresh button asked for it (its spinner turns).
+    pub(crate) accounts_refreshing: bool,
+    pub(crate) accounts_asked: bool,
     /// Limits tab view: false the numbers, true the pace chart.
     pub(crate) usage_chart: bool,
     /// Plan limits over time (see `crate::limit_history`), for the pace chart.
@@ -1002,6 +1005,8 @@ impl Workspace {
             usage_chart: true,
             usage_anim: std::cell::Cell::new((u64::MAX, std::time::Instant::now())),
             usage_refreshing: false,
+            accounts_refreshing: false,
+            accounts_asked: false,
             limit_history: Default::default(),
             home_page: 0,
             activity_hover: None,

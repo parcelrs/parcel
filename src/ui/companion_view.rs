@@ -309,10 +309,13 @@ impl Workspace {
     /// `saved`: also reads the limits of the accounts not in use (once at launch and now and then; each costs a
     /// request to the provider).
     pub(crate) fn refresh_accounts_with(&mut self, saved: bool, cx: &mut Context<Self>) {
-        if !crate::accounts::available() { return; }
+        if !crate::accounts::available() || self.accounts_refreshing { return; }
+        self.accounts_refreshing = true;
         cx.spawn(async move |this, cx| {
             let list = cx.background_spawn(async move { crate::accounts::status(saved) }).await;
             let _ = this.update(cx, |ws, cx| {
+                ws.accounts_refreshing = false;
+                if std::mem::take(&mut ws.accounts_asked) { cx.notify(); }
                 // Remember each account's limits while it is the one in use, and give every saved account the
                 // last ones known, so switching can be chosen by what is left.
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
