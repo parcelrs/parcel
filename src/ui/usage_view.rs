@@ -330,15 +330,16 @@ impl Workspace {
             ;
         let mut col = v_flex().gap_2().child(head);
         let note = |t: String| div().px_2().text_size(px(ui - 1.5)).line_height(px(ui + 3.)).text_color(p.muted).child(t);
-        // Every saved account of this tool (aisw), each on its own row with its limits: the one in use live, the
-        // others as they were when last in use. A click switches; the box below lets Parcel switch by itself.
+        // Every saved account of this tool (aisw), each on its own row with its limits: the one in use live (or as it
+        // was, with its age, when aisw reports none), the others as they were when last in use. A click switches; the box below lets Parcel switch by itself.
         if let Some(acc) = self.accounts.iter().find(|a| a.tool == key).filter(|a| !a.saved.is_empty()) {
             let switching = self.account_switching;
             let now = now_secs();
             let ago = |at: u64| { let m = (now - at as i64).max(0) / 60; if m < 1 { "just now".to_string() } else if m < 60 { format!("{m} min ago") } else if m < 48 * 60 { format!("{} h ago", m / 60) } else { format!("{} days ago", m / 1440) } };
             let mut block = v_flex().mx_2().rounded(px(8.)).bg(p.hover).overflow_hidden();
             for (i, s) in acc.saved.iter().enumerate() {
-                let usage = if s.active { acc.usage.clone().or(s.usage.clone()) } else { s.usage.clone() }.map(|u| u.at(now));
+                let (usage, live) = crate::accounts::shown_usage(s.active, acc.usage.as_ref(), s.usage.as_ref());
+                let usage = usage.map(|u| u.at(now));
                 // "5h 50% used · resets 12:09 AM · week 38%", each value in its own colour (green, amber from 60 %,
                 // red from 85 %), the times faint; a reset that has passed counts as unused.
                 let level = |v: f64| if v >= 85. { p.danger } else if v >= 60. { p.warning } else { p.success };
@@ -350,7 +351,8 @@ impl Workspace {
                         if let Some(f) = five { parts.push((format!("5h {}% used", f.round() as i64), level(f))); }
                         if let Some(t) = reset.filter(|t| *t > now) { parts.push((format!("resets {}", clock(t)), p.faint)); }
                         if let Some(w) = u.week_percent { parts.push((format!("week {}%", w.round() as i64), level(w))); }
-                        if !s.active { if let Some(at) = s.as_of { parts.push((ago(at), p.faint)); } }
+                        // Limits that aren't live say how old they are, also for the account in use.
+                        if !live { if let Some(at) = s.as_of { parts.push((ago(at), p.faint)); } }
                     }
                     None if s.active => parts.push(("No limits reported".into(), p.faint)),
                     None => parts.push(("Limits show once it has been in use".into(), p.faint)),

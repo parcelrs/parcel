@@ -30,6 +30,16 @@ impl Usage {
     }
 }
 
+/// The limits to show for a saved account and whether they are live. The account in use shows what aisw reports
+/// now; when aisw reports none (the login's token has run out, the provider didn't answer) it shows what was last
+/// known, which is not live and so is shown with its age. The others only have what was last known.
+pub fn shown_usage(active: bool, live: Option<&Usage>, remembered: Option<&Usage>) -> (Option<Usage>, bool) {
+    match (active, live) {
+        (true, Some(u)) => (Some(u.clone()), true),
+        _ => (remembered.cloned(), false),
+    }
+}
+
 /// One tool's accounts as aisw reports them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolAccounts {
@@ -68,4 +78,23 @@ pub fn switch(tool: &str, profile: &str) -> anyhow::Result<()> {
     if out.status.success() { return Ok(()); }
     let err = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()).unwrap_or_else(|| "aisw couldn't switch".into());
     anyhow::bail!("{err}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(five: f64) -> Usage { Usage { five_hour_percent: Some(five), ..Default::default() } }
+
+    #[test]
+    fn the_account_in_use_shows_live_limits_and_falls_back_to_old_ones_marked_as_not_live() {
+        let (now, old) = (usage(3.), usage(91.));
+        // aisw reports limits for the account in use: those, live.
+        assert_eq!(shown_usage(true, Some(&now), Some(&old)), (Some(now.clone()), true));
+        // aisw reports none: what was known, not live (the row then says how old it is).
+        assert_eq!(shown_usage(true, None, Some(&old)), (Some(old.clone()), false));
+        assert_eq!(shown_usage(true, None, None), (None, false));
+        // Another account never takes the live limits, which are the account in use's.
+        assert_eq!(shown_usage(false, Some(&now), Some(&old)), (Some(old), false));
+    }
 }
