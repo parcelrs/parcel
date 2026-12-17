@@ -68,9 +68,13 @@ jobs:
         shell: bash
         run: |
           cd dist
-          for f in Parcel-${{ matrix.target }}.*; do
-            if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi
-          done > Parcel-${{ matrix.target }}.sha256
+          # Only the packages: the list itself is written after the loop, so it never lists itself.
+          sums=""
+          for f in Parcel-${{ matrix.target }}.zip Parcel-${{ matrix.target }}.tar.gz; do
+            [ -f "$f" ] || continue
+            if command -v sha256sum >/dev/null; then sums+="$(sha256sum "$f" | tr -d '*')"$'\n'; else sums+="$(shasum -a 256 "$f")"$'\n'; fi
+          done
+          printf '%s' "$sums" > Parcel-${{ matrix.target }}.sha256
           cat Parcel-${{ matrix.target }}.sha256
       - uses: actions/upload-artifact@v4
         with:
