@@ -5462,7 +5462,7 @@ dependencies = [
 
 [[package]]
 name = "parcel"
-version = "1.0.0-beta.1"
+version = "1.0.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "alacritty_terminal",
