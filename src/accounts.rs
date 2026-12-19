@@ -24,7 +24,9 @@ pub struct Usage { #[serde(default)] pub five_hour_percent: Option<f64>, #[serde
     /// own limits while the account is in use, so an account not used since shows its week as unused once it has reset.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub week_resets: Option<i64>,
     /// The same as aisw reports it (an ISO time), from the versions that do; read once into `week_resets`.
-    #[serde(default, skip_serializing)] pub week_resets_at: Option<String> }
+    #[serde(default, skip_serializing)] pub week_resets_at: Option<String>,
+    /// Free resets of the limits the account has (aisw reports them for Codex).
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub reset_credits: Option<u32> }
 
 impl Usage {
     /// With the weekly reset filled in: what aisw reports, else the provider's own limits (`provider`), else the
@@ -179,8 +181,9 @@ mod tests {
         // A version of aisw that reports the weekly reset and the limits of the accounts not in use.
         let new: Vec<ToolAccounts> = serde_json::from_str(r#"[{"tool":"claude","account":"a","saved":[
             {"profile":"p","account":"a","active":true},
-            {"profile":"q","account":"b","usage":{"five_hour_percent":6,"week_percent":69,"week_resets_at":"2026-12-17T11:00:00Z"}}]}]"#).unwrap();
+            {"profile":"q","account":"b","usage":{"five_hour_percent":6,"week_percent":69,"week_resets_at":"2026-12-17T11:00:00Z","reset_credits":2}}]}]"#).unwrap();
         let u = new[0].saved[1].usage.clone().unwrap();
+        assert_eq!(u.reset_credits, Some(2));
         assert!(u.week_percent == Some(69.) && new[0].saved[0].usage.is_none());
         let reset = crate::usage::parse_time("2026-12-17T11:00:00Z");
         assert!(reset.is_some());

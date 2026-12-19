@@ -361,6 +361,8 @@ impl Workspace {
                             week.push((format!("week {}% used", w.round() as i64), level(w)));
                             if let Some(t) = u.week_resets.filter(|t| *t > now) { week.push((format!("resets {}", clock(t)), p.faint)); }
                         }
+                        // Free resets the provider gives this account (Codex), where they can be used.
+                        if let Some(n) = u.reset_credits.filter(|n| *n > 0) { (if week.is_empty() { &mut five } else { &mut week }).push((if n == 1 { "1 free reset".into() } else { format!("{n} free resets") }, p.success)); }
                         // Limits that aren't live say how old they are, also for the account in use.
                         if !live { if let Some(at) = s.as_of { if week.is_empty() { five.push((ago(at), p.faint)) } else { week.push((ago(at), p.faint)) } } }
                         lines.extend([five, week].into_iter().filter(|l| !l.is_empty()));
@@ -467,19 +469,35 @@ impl Workspace {
         let mut list = v_flex().gap_0p5();
         for (i, (key, name, limits)) in self.limit_providers(usage).into_iter().enumerate() {
             let chosen = (self.usage_provider == 1) == (key == "codex");
-            let b = binding(&limits).cloned();
+            let mut b = binding(&limits).cloned();
             // Every window reported has started over since: nothing is used (the same as the rows count it).
             let started_over = b.is_none() && !limits.is_empty();
+            // Claude's limits aren't read by Parcel: aisw reads them for the account in use, and when it reports none
+            // this round (the provider asked to wait) the last ones known stand in, with their age.
+            let claude = self.accounts.iter().find(|a| a.tool == "claude" && !a.saved.is_empty());
+            let mut age = None;
+            if key == "claude" && b.is_none() {
+                if let Some(a) = claude {
+                    let now = now_secs();
+                    let active = a.saved.iter().find(|s| s.active);
+                    let (u, live) = crate::accounts::shown_usage(true, a.usage.as_ref(), active.and_then(|s| s.usage.as_ref()));
+                    if let Some(u) = u.map(|u| if live { u.at(now) } else { u.aged(active.and_then(|s| s.as_of), now) }) {
+                        let five = u.five_hour_percent.map(|v| crate::usage::Limit { label: "5-hour".into(), used: v, resets_at: u.five_hour_resets_at.as_deref().and_then(crate::usage::parse_time).filter(|t| *t > now), window: Some(5 * 3600) });
+                        let week = u.week_percent.map(|v| crate::usage::Limit { label: "Weekly".into(), used: v, resets_at: u.week_resets.filter(|t| *t > now), window: Some(7 * 86_400) });
+                        // The one with the least left binds; on a tie the week, which lasts longer.
+                        b = match (five, week) { (Some(f), Some(w)) => Some(if f.used > w.used { f } else { w }), (f, w) => f.or(w) };
+                        if !live { age = active.and_then(|s| s.as_of); }
+                    }
+                }
+            }
             let left = if started_over { Some(100.) } else { b.as_ref().map(|b| (100. - b.used).clamp(0., 100.)) };
             let color = left.map(|l| self.left_color(l, p)).unwrap_or(p.muted);
-            // Claude's limits aren't read by Parcel: aisw reads them for the account in use, when it is there.
-            let claude = self.accounts.iter().find(|a| a.tool == "claude" && !a.saved.is_empty());
-            let sub = match &b { Some(b) => format!("{}{}", b.label.split(" · ").next().unwrap_or_default(), b.resets_at.map(|t| format!(", until {}", clock(t))).unwrap_or_default()),
+            let ago = |at: u64| { let m = (now_secs() - at as i64).max(0) / 60; if m < 60 { format!("{m} min ago") } else if m < 48 * 60 { format!("{} h ago", m / 60) } else { format!("{} days ago", m / 1440) } };
+            let sub = match &b { Some(b) => format!("{}{}{}", b.label.split(" · ").next().unwrap_or_default(), b.resets_at.map(|t| format!(", until {}", clock(t))).unwrap_or_default(),
+                    age.map(|at| format!(" · {}", ago(at))).unwrap_or_default()),
                 None if started_over => "Limits have reset".into(),
-                None if key == "claude" => match claude {
-                    Some(a) => a.usage.as_ref().map(|u| u.at(now_secs()).summary()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Limits can't be read right now".into()),
-                    None => "Plan limits aren't shown".into(),
-                },
+                None if key == "claude" && claude.is_some() => "Limits can't be read right now".into(),
+                None if key == "claude" => "Plan limits aren't shown".into(),
                 None => "No limits reported".into() };
             list = list.child(h_flex().id(("account", i)).px_2().py_2().gap_3().rounded(px(8.)).cursor_pointer().when(chosen, |d| d.bg(p.hover)).hover(|d| d.bg(p.hover_strong))
                 .child(cli_icons::tool_icon(key, 22., p))
@@ -627,7 +645,17 @@ impl Workspace {
         // Accounts: the providers whose limits can be shown.
         if self.usage_page == 3 {
             let grow = self.usage_progress();
-            return pop.p_2().gap_1().child(back("Accounts".into(), cx)).child(self.render_accounts(&usage, p, cx))
+            // Read again: the limits Parcel scans, and every saved account's through aisw.
+            let reading = self.usage_refreshing || self.accounts_asked;
+            let refresh = div().id("accounts-refresh").size(px(24.)).flex().flex_shrink_0().items_center().justify_center().rounded(px(6.)).cursor_pointer().hover(|d| d.bg(p.control_hover)).tip_anyway("Read again")
+                .child(if reading { icons::spinner(12., p.icon).into_any_element() } else { Icon::new(IconName::RefreshCw).size(px(13.)).text_color(p.icon).into_any_element() })
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.refresh_usage(cx);
+                    if crate::accounts::available() && !ws.accounts_refreshing { ws.accounts_asked = true; ws.refresh_accounts_with(true, cx); }
+                    cx.notify();
+                }));
+            let head = h_flex().pr_1().child(div().flex_1().min_w_0().child(back("Accounts".into(), cx))).child(refresh);
+            return pop.p_2().gap_1().child(head).child(self.render_accounts(&usage, p, cx))
                 .child(canvas(|_, _, _| {}, move |_, _, window, _| if grow < 1. { window.request_animation_frame(); }).size_0())
                 .into_any_element();
         }
