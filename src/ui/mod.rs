@@ -587,6 +587,8 @@ pub struct Workspace {
     /// Agent spend from their local logs (None until the first scan), the usage popover, and its range.
     pub(crate) usage: Option<crate::usage::Usage>,
     pub(crate) usage_open: bool,
+    /// When the limits of the saved accounts not in use were last asked for (aisw `--saved`).
+    pub(crate) accounts_saved_read: Option<std::time::Instant>,
     pub(crate) usage_range: usize,
     /// Where the spend pill was drawn (the popover opens under it), and the popover's page (0 spend, 1 tabs).
     pub(crate) usage_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
@@ -997,6 +999,7 @@ impl Workspace {
             more_menu: false,
             usage: None,
             usage_open: false,
+            accounts_saved_read: None,
             usage_range: 1,
             usage_anchor: Default::default(),
             activity_anchor: Default::default(),

@@ -281,14 +281,15 @@ impl Workspace {
     fn auto_switch_accounts(&mut self, cx: &mut Context<Self>) {
         static LAST: std::sync::Mutex<Option<std::collections::HashMap<String, std::time::Instant>>> = std::sync::Mutex::new(None);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let left = |u: &crate::accounts::Usage| { let u = u.at(now); (100. - u.five_hour_percent.unwrap_or(0.)).min(100. - u.week_percent.unwrap_or(0.)) };
+        let left = |u: &crate::accounts::Usage| (100. - u.five_hour_percent.unwrap_or(0.)).min(100. - u.week_percent.unwrap_or(0.));
         for t in self.accounts.clone() {
             let Some(u) = &t.usage else { continue };
             let near = u.five_hour_percent.is_some_and(|v| v >= 90.) || u.week_percent.is_some_and(|v| v >= 95.);
             if !near || t.saved.len() < 2 { continue; }
-            let current = left(u);
-            let best = t.saved.iter().filter(|s| !s.active && s.account != t.account)
-                .map(|s| (s.usage.as_ref().map(left).unwrap_or(50.), s))
+            let current = left(&u.at(now));
+            // A saved login the provider refuses can't take over.
+            let best = t.saved.iter().filter(|s| !s.active && s.account != t.account && !s.needs_login && s.problem.is_none())
+                .map(|s| (s.usage.as_ref().map(|u| left(&u.aged(s.as_of, now))).unwrap_or(50.), s))
                 .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             let Some((room, s)) = best else { continue };
             if room < current + 10. { continue; }
@@ -306,11 +307,19 @@ impl Workspace {
 
     pub(crate) fn refresh_accounts(&mut self, cx: &mut Context<Self>) { self.refresh_accounts_with(false, cx); }
 
+    /// The saved accounts' limits again when they are about to be looked at (the limits shown) and were last read
+    /// more than two minutes ago, so what shows is current without waiting for the ten-minute round.
+    pub(crate) fn refresh_saved_limits_if_old(&mut self, cx: &mut Context<Self>) {
+        if self.accounts_saved_read.is_some_and(|at| at.elapsed().as_secs() < 120) { return; }
+        self.refresh_accounts_with(true, cx);
+    }
+
     /// `saved`: also reads the limits of the accounts not in use (once at launch and now and then; each costs a
     /// request to the provider).
     pub(crate) fn refresh_accounts_with(&mut self, saved: bool, cx: &mut Context<Self>) {
         if !crate::accounts::available() || self.accounts_refreshing { return; }
         self.accounts_refreshing = true;
+        if saved { self.accounts_saved_read = Some(std::time::Instant::now()); }
         cx.spawn(async move |this, cx| {
             let list = cx.background_spawn(async move { crate::accounts::status(saved) }).await;
             let _ = this.update(cx, |ws, cx| {
@@ -345,6 +354,15 @@ impl Workspace {
                         let remembered = ws.state.account_limits.get(&key).and_then(|(old, _)| old.week_resets);
                         ws.state.account_limits.insert(key, (u.clone().with_week_reset(week, remembered, now as i64), now));
                         changed = true;
+                    }
+                }
+                // Only the rounds that read the saved accounts say which of them the provider refuses: the others keep
+                // what the last one said, and so does an account that round couldn't read (the provider said nothing,
+                // or asked to wait).
+                for t in list.iter_mut() {
+                    let Some(old) = ws.accounts.iter().find(|o| o.tool == t.tool) else { continue };
+                    for s in t.saved.iter_mut().filter(|s| !saved || (s.usage.is_none() && !s.needs_login && s.problem.is_none())) {
+                        if let Some(o) = old.saved.iter().find(|o| o.profile == s.profile) { s.needs_login = o.needs_login; s.problem = o.problem.clone(); }
                     }
                 }
                 for t in list.iter_mut() {

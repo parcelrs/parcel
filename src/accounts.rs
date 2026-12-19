@@ -12,6 +12,10 @@ pub struct Saved {
     /// (seconds since the epoch). Filled in by Parcel; the phone shows them too.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub as_of: Option<u64>,
+    /// aisw (`--saved`): the provider refused this saved login when it was refreshed; it has to be signed in again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub needs_login: bool,
+    /// aisw (`--saved`): why the provider gave no limits for it, in the provider's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub problem: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -38,6 +42,17 @@ impl Usage {
         if let Some(f) = self.five_hour_percent { parts.push(format!("5h {}% used", f.round() as i64)); }
         if let Some(w) = self.week_percent { parts.push(format!("week {}%", w.round() as i64)); }
         parts.join(" · ")
+    }
+
+    /// As it stands at `now` for limits read at `as_of`: as `at`, and a window that has certainly started over
+    /// since, though its reset time isn't known (the 5-hour one after five hours, the week after seven days),
+    /// counts as unused too.
+    pub fn aged(&self, as_of: Option<u64>, now: i64) -> Usage {
+        let mut u = self.at(now);
+        let Some(age) = as_of.map(|at| now - at as i64) else { return u };
+        if age >= 5 * 3600 && u.five_hour_resets_at.as_deref().and_then(crate::usage::parse_time).is_none() { u.five_hour_percent = u.five_hour_percent.map(|_| 0.); }
+        if age >= 7 * 86_400 && u.week_resets.is_none() { u.week_percent = u.week_percent.map(|_| 0.); }
+        u
     }
 
     /// As it stands at `now`: a window whose reset has passed counts as unused.
@@ -119,6 +134,36 @@ mod tests {
         assert_eq!(shown_usage(true, None, None), (None, false));
         // Another account never takes the live limits, which are the account in use's.
         assert_eq!(shown_usage(false, Some(&now), Some(&old)), (Some(old), false));
+    }
+
+    #[test]
+    fn a_window_that_has_certainly_started_over_counts_as_unused() {
+        let now = 1_796_000_000;
+        let u = Usage { five_hour_percent: Some(40.), week_percent: Some(64.), ..Default::default() };
+        // Read an hour ago, no reset times known: as it was.
+        let h = u.aged(Some((now - 3600) as u64), now);
+        assert!(h.five_hour_percent == Some(40.) && h.week_percent == Some(64.));
+        // Six hours ago: the 5-hour window is over; sixteen days ago: the week too.
+        let six = u.aged(Some((now - 6 * 3600) as u64), now);
+        assert!(six.five_hour_percent == Some(0.) && six.week_percent == Some(64.));
+        assert_eq!(u.aged(Some((now - 16 * 86_400) as u64), now).week_percent, Some(0.));
+        // A known reset still ahead wins over the age.
+        let ahead = Usage { week_resets: Some(now + 3600), ..u.clone() };
+        assert_eq!(ahead.aged(Some((now - 8 * 86_400) as u64), now).week_percent, Some(64.));
+        // Live limits (no age): as they are.
+        assert_eq!(u.aged(None, now), u);
+    }
+
+    #[test]
+    fn aisw_says_which_saved_login_needs_signing_in_again() {
+        let list: Vec<ToolAccounts> = serde_json::from_str(r#"[{"tool":"claude","account":"a","saved":[
+            {"profile":"p","account":"a","active":true},
+            {"profile":"q","account":"b","needs_login":true},
+            {"profile":"r","account":"c","problem":"OAuth authentication is currently not allowed for this organization."}]}]"#).unwrap();
+        let s = &list[0].saved;
+        assert!(!s[0].needs_login && s[0].problem.is_none());
+        assert!(s[1].needs_login && s[2].problem.as_deref().is_some_and(|p| p.contains("not allowed")));
+        assert!(!serde_json::to_string(&s[0]).unwrap().contains("needs_login"));
     }
 
     #[test]

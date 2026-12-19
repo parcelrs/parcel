@@ -324,7 +324,7 @@ impl Workspace {
                 .child(cli_icons::tool_icon(key, 15., p))
                 .child(div().text_size(px(ui + 0.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(name))
                 .when(several, |d| d.child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(p.faint)).tip_anyway("Accounts")
-                    .on_click(cx.listener(|ws, _, _, cx| { ws.usage_page = 3; cx.notify(); }))))
+                    .on_click(cx.listener(|ws, _, _, cx| { ws.usage_page = 3; ws.refresh_saved_limits_if_old(cx); cx.notify(); }))))
             .child(div().flex_1())
             .when(has_limits, |d| d.child(view_toggle))
             ;
@@ -339,41 +339,55 @@ impl Workspace {
             let mut block = v_flex().mx_2().rounded(px(8.)).bg(p.hover).overflow_hidden();
             for (i, s) in acc.saved.iter().enumerate() {
                 let (usage, live) = crate::accounts::shown_usage(s.active, acc.usage.as_ref(), s.usage.as_ref());
-                let usage = usage.map(|u| u.at(now));
-                // "5h 50% used · resets 12:09 AM · week 38%", each value in its own colour (green, amber from 60 %,
-                // red from 85 %), the times faint; a reset that has passed counts as unused.
-                let level = |v: f64| if v >= 85. { p.danger } else if v >= 60. { p.warning } else { p.success };
-                let mut parts: Vec<(String, Hsla)> = vec![];
+                // Limits that aren't live age: a window that has certainly started over since counts as unused.
+                let usage = usage.map(|u| if live { u.at(now) } else { u.aged(s.as_of, now) });
+                // Two short lines, "5h 50% used · resets 12:09 AM" and "week 38% used · resets Thu 4 AM", each value in
+                // its own colour (green, amber from 60 %, red from 85 %), the times faint; a reset that has passed counts
+                // as unused. A login the provider refuses keeps its last values, faint, under a warning.
+                let refused = s.needs_login || s.problem.is_some();
+                let level = |v: f64| if refused { p.faint } else if v >= 85. { p.danger } else if v >= 60. { p.warning } else { p.success };
+                let mut lines: Vec<Vec<(String, Hsla)>> = vec![];
                 match &usage {
+                    // Refused (signed out, a subscription that has ended): its old numbers would only mislead.
+                    Some(_) if refused => {}
                     Some(u) => {
-                        let reset = u.five_hour_resets_at.as_deref().and_then(crate::usage::parse_time);
-                        let five = u.five_hour_percent;
-                        if let Some(f) = five { parts.push((format!("5h {}% used", f.round() as i64), level(f))); }
-                        if let Some(t) = reset.filter(|t| *t > now) { parts.push((format!("resets {}", clock(t)), p.faint)); }
-                        if let Some(w) = u.week_percent { parts.push((format!("week {}%", w.round() as i64), level(w))); }
+                        let mut five: Vec<(String, Hsla)> = vec![];
+                        if let Some(f) = u.five_hour_percent {
+                            five.push((format!("5h {}% used", f.round() as i64), level(f)));
+                            if let Some(t) = u.five_hour_resets_at.as_deref().and_then(crate::usage::parse_time).filter(|t| *t > now) { five.push((format!("resets {}", clock(t)), p.faint)); }
+                        }
+                        let mut week: Vec<(String, Hsla)> = vec![];
+                        if let Some(w) = u.week_percent {
+                            week.push((format!("week {}% used", w.round() as i64), level(w)));
+                            if let Some(t) = u.week_resets.filter(|t| *t > now) { week.push((format!("resets {}", clock(t)), p.faint)); }
+                        }
                         // Limits that aren't live say how old they are, also for the account in use.
-                        if !live { if let Some(at) = s.as_of { parts.push((ago(at), p.faint)); } }
+                        if !live { if let Some(at) = s.as_of { if week.is_empty() { five.push((ago(at), p.faint)) } else { week.push((ago(at), p.faint)) } } }
+                        lines.extend([five, week].into_iter().filter(|l| !l.is_empty()));
                     }
-                    None if s.active => parts.push(("No limits reported".into(), p.faint)),
-                    None => parts.push(("Limits show once it has been in use".into(), p.faint)),
+                    None if s.active => lines.push(vec![("No limits reported".into(), p.faint)]),
+                    None if refused => {}
+                    None => lines.push(vec![("Limits show once it has been in use".into(), p.faint)]),
                 }
-                let mut line = h_flex().min_w_0().overflow_hidden().whitespace_nowrap().text_size(px(ui - 2.));
-                for (i, (t, c)) in parts.into_iter().enumerate() {
-                    if i > 0 { line = line.child(div().flex_shrink_0().px(px(4.)).text_color(p.faint).child("·")); }
-                    line = line.child(div().flex_shrink_0().text_color(c).child(t));
-                }
+                if s.needs_login { lines.push(vec![("Signed out: sign in to this account again".into(), p.warning)]); }
+                else if s.problem.is_some() { lines.push(vec![("Can't be used now: the provider refuses this login".into(), p.warning)]); }
+                let lines: Vec<_> = lines.into_iter().map(|parts| {
+                    let mut line = h_flex().min_w_0().overflow_hidden().whitespace_nowrap().text_size(px(ui - 2.));
+                    for (i, (t, c)) in parts.into_iter().enumerate() {
+                        if i > 0 { line = line.child(div().flex_shrink_0().px(px(4.)).text_color(p.faint).child("·")); }
+                        line = line.child(div().flex_shrink_0().text_color(c).child(t));
+                    }
+                    line
+                }).collect();
                 let (tool, profile, active) = (acc.tool.clone(), s.profile.clone(), s.active);
-                // Opened with the chevron: the account in full (the row cuts it), when each limit resets, how fresh.
+                // Opened with the chevron: the account in full (the row cuts it), what the provider said, how fresh.
                 let open = self.accounts_open.contains(&format!("{tool}|{profile}"));
                 let mut details: Vec<(&'static str, String)> = vec![("Account", s.account.clone())];
-                if let Some(u) = &usage {
-                    if let Some(t) = u.five_hour_resets_at.as_deref().and_then(crate::usage::parse_time).filter(|t| *t > now) { details.push(("5-hour limit", format!("resets {}", clock(t)))); }
-                    if let Some(t) = u.week_resets.filter(|t| *t > now) { details.push(("Week", format!("resets {}", clock(t)))); }
-                }
+                if let Some(pr) = &s.problem { details.push(("Provider", pr.clone())); }
                 details.push(("Read", if live { "just now".to_string() } else { s.as_of.map(ago).unwrap_or_else(|| "not yet".to_string()) }));
                 let toggle_key = format!("{tool}|{profile}");
                 block = block.child(h_flex().id(("account-row", i)).px_2p5().py(px(6.)).gap_2().items_start().when(i > 0, |d| d.border_t_1().border_color(p.border))
-                    .when(!active && !switching, |d| d.cursor_pointer().hover(|d| d.bg(p.hover_strong)).tip("Switch to this account"))
+                    .when(!active && !switching, |d| d.cursor_pointer().hover(|d| d.bg(p.hover_strong)).tip(if refused { "Switch to this account (the provider refuses it now)" } else { "Switch to this account" }))
                     // The account in use is marked by its own icon (a person with a check, a spinner while switching), so the
                     // right end keeps only the chevron.
                     .child(div().pt(px(1.)).child(if active && switching { icons::spinner(13., p.muted).into_any_element() }
@@ -382,7 +396,7 @@ impl Workspace {
                         .child(h_flex().gap_1p5().min_w_0()
                             .child(div().flex_shrink_0().text_size(px(ui - 1.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(s.profile.clone()))
                             .child(div().min_w_0().truncate().text_size(px(ui - 1.5)).text_color(p.muted).child(s.account.clone())))
-                        .child(line)
+                        .children(lines)
                         .when(open, |d| d.child(v_flex().pt(px(3.)).gap(px(1.)).children(details.into_iter().map(|(k, v)| h_flex().gap_2().items_start().text_size(px(ui - 2.))
                             .child(div().flex_shrink_0().w(px(64.)).text_color(p.faint).child(k))
                             .child(div().flex_1().min_w_0().text_color(p.muted).child(v)))))))
@@ -520,7 +534,7 @@ impl Workspace {
                 .tip(format!("{name} {}: {}% left. Click for limits", l.label.replace(" · ", " "), left.round() as i64))
                 .child(icons::ring(13., (left / 100.) as f32, color))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| { window.prevent_default(); cx.stop_propagation(); })
-                .on_click(cx.listener(|ws, _, _, cx| { cx.stop_propagation(); ws.usage_open = !(ws.usage_open && ws.usage_tab == 1); ws.usage_tab = 1; ws.usage_page = 0; cx.notify(); }))
+                .on_click(cx.listener(|ws, _, _, cx| { cx.stop_propagation(); ws.usage_open = !(ws.usage_open && ws.usage_tab == 1); ws.usage_tab = 1; ws.usage_page = 0; if ws.usage_open { ws.refresh_saved_limits_if_old(cx); } cx.notify(); }))
         });
         let ui = metrics::small();
         let anchor = self.usage_anchor.clone();
@@ -665,7 +679,7 @@ impl Workspace {
         let this_tab = cx.entity().downgrade();
         let tab = self.usage_tab.min(1);
         let tabs_seg = metrics::segmented_wide("usage-tab", &["Spend", "Limits"], tab, ui - 1., p, window, cx,
-            move |i, _, cx| { let _ = this_tab.update(cx, |ws, cx| { ws.usage_tab = i; cx.notify(); }); });
+            move |i, _, cx| { let _ = this_tab.update(cx, |ws, cx| { ws.usage_tab = i; if i == 1 { ws.refresh_saved_limits_if_old(cx); } cx.notify(); }); });
         // The tabs, a refresh beside them, and a frame clock while the charts grow in.
         let reading = self.usage_refreshing || self.accounts_asked;
         let tabs_seg = h_flex().gap_1p5()
