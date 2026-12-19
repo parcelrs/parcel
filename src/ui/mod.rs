@@ -397,6 +397,11 @@ pub struct Workspace {
     /// in the usage popover.
     pub(crate) accounts: Vec<crate::accounts::ToolAccounts>,
     pub(crate) account_switching: bool,
+    /// The account being switched to (tool, profile), whose row shows the spinner.
+    pub(crate) account_switch_to: Option<(String, String)>,
+    /// Terminals (by id) whose agent starts again in its conversation when its turn ends: it was at work when its
+    /// account was switched (see `restart_after_switch`).
+    pub(crate) restart_after_turn: HashSet<String>,
     pub(crate) account_pick: bool,
     ws_menu: bool,
     projects_collapsed: bool,
@@ -854,6 +859,8 @@ impl Workspace {
             companion_qr: false,
             accounts: vec![],
             account_switching: false,
+            account_switch_to: None,
+            restart_after_turn: HashSet::new(),
             account_pick: false,
             ws_menu: false,
             projects_collapsed: false,
@@ -1666,6 +1673,13 @@ impl Workspace {
                 for p in &projects {
                     if ws.project_cache.get(&p.key).is_none_or(|(g, _)| *g <= generation) { ws.project_cache.insert(p.key.clone(), (generation, p.clone())); }
                 }
+                // The icons found, for the next launch.
+                let mut icons_changed = false;
+                for p in &projects {
+                    let icons = (p.app_icon.clone(), p.logo.clone());
+                    if ws.state.project_icons.get(&p.key) != Some(&icons) { ws.state.project_icons.insert(p.key.clone(), icons); icons_changed = true; }
+                }
+                if icons_changed { ws.save_state(); }
                 ws.ws_fresh.insert(wkey, std::time::Instant::now());
                 if ws.projects_generation != generation { cx.notify(); return; }
                 ws.apply_projects(projects, true, cx);
@@ -1689,7 +1703,10 @@ impl Workspace {
             return p;
         }
         let root = chosen.unwrap_or_else(|| path.to_path_buf());
-        Project { key, avatar, name, worktree: worktree_name(&root), root, branch: None, connections: vec![], error: None, logo: None, app_icon: None, worktrees: vec![], can_worktree: false }
+        // Its icons as found last time, while the folder is read again (a file gone since isn't shown).
+        let (app_icon, logo) = self.state.project_icons.get(&key).cloned().unwrap_or_default();
+        let (app_icon, logo) = (app_icon.filter(|p| p.is_file()), logo.filter(|p| p.is_file()));
+        Project { key, avatar, name, worktree: worktree_name(&root), root, branch: None, connections: vec![], error: None, logo, app_icon, worktrees: vec![], can_worktree: false }
     }
 
     /// Puts a list in the sidebar: sorted as the workspace sorts, then whatever waited for it (a project
@@ -3645,12 +3662,12 @@ impl Workspace {
     }
 
     /// The terminals whose agent never says which conversation it is in (Antigravity, Copilot, OpenCode, Cursor,
-    /// Kimi, Qwen, Droid) and that have none yet: they are found by the agent's folder and the time it started.
+    /// Kimi, Qwen, Droid), or Codex when its hook didn't say, and that have none yet: they are found by the agent's folder and the time it started.
     /// `all` looks at every one; otherwise a terminal whose agent has run for a while is looked at only now and then.
     fn session_looks(&self, all: bool, cx: &App) -> Vec<SessionLook> {
         let terms = self.agent_terminals(cx);
         let round = self.session_rounds;
-        terms.iter().filter(|(_, a)| crate::resume::reports_nothing(a)).filter_map(|(view, agent)| {
+        terms.iter().filter(|(_, a)| crate::resume::found_by_folder(a)).filter_map(|(view, agent)| {
             let r = view.read(cx);
             // An agent Parcel hasn't seen start has no start time to tell its conversation from older ones.
             let since = r.agent_started.filter(|_| r.agent_session.is_none())?;
@@ -3854,7 +3871,20 @@ impl Workspace {
                 Err(e) => { crate::ui::toast(format!("Could not start terminal: {e}"), cx); return None; }
             }
         };
-        let view = cx.new(|cx| { let mut terminal = TerminalView::new(spawned, font, size, cx); terminal.local_files = agent.as_deref() != Some("ssh"); terminal.agent = agent.as_deref().is_some_and(|a| a != "ssh"); terminal });
+        let view = self.terminal_view(spawned, agent.as_deref(), font, size, window, cx);
+        let id = self.next_id; self.next_id += 1;
+        self.touch(Some(cwd));
+        self.tabs.push(Tab { id, kind: TabKind::Terminal { view: view.clone(), title, agent } });
+        self.active_tab = Some(id); self.reveal_tab.set(true); self.settings_page = None;
+        view.update(cx, |v, cx| v.focus(window, cx));
+        self.sync_terminals(cx);
+        cx.notify();
+        Some(view)
+    }
+
+    /// The view of a terminal just spawned, wired to the workspace.
+    fn terminal_view(&mut self, spawned: terminal::Spawned, agent: Option<&str>, font: Font, size: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Entity<TerminalView> {
+        let view = cx.new(|cx| { let mut terminal = TerminalView::new(spawned, font, size, cx); terminal.local_files = agent != Some("ssh"); terminal.agent = agent.is_some_and(|a| a != "ssh"); terminal });
         cx.subscribe(&view, |_, _, _: &terminal::TerminalReady, cx| cx.notify()).detach();
         // An agent with no Stop hook: its screen going quiet is its turn ending.
         cx.subscribe_in(&view, window, |ws, view, _: &terminal::TurnQuiet, window, cx| {
@@ -3865,14 +3895,56 @@ impl Workspace {
             // `parcel ls` shows it idle now.
             ws.sync_terminals(cx);
         }).detach();
-        let id = self.next_id; self.next_id += 1;
-        self.touch(Some(cwd));
-        self.tabs.push(Tab { id, kind: TabKind::Terminal { view: view.clone(), title, agent } });
-        self.active_tab = Some(id); self.reveal_tab.set(true); self.settings_page = None;
-        view.update(cx, |v, cx| v.focus(window, cx));
+        view
+    }
+
+    /// Starts the agent of terminal tab `tab` again, in place and in its own conversation: a CLI that reads its
+    /// login only when it starts (Codex) moves to the account just switched to. Not an agent at work (it would be cut
+    /// short) nor one whose conversation isn't known (it would start over); false when it wasn't restarted.
+    pub(crate) fn restart_agent_tab(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((old, own)) = self.tabs.iter().find(|t| t.id == tab).and_then(|t| match &t.kind { TabKind::Terminal { view, agent, .. } => Some((view.clone(), agent.clone())), _ => None }) else { return false };
+        let saved = {
+            let r = old.read(cx);
+            if r.busy || r.exited || r.agent_session.is_none() { return false; }
+            saved_terminal(r, own, None)
+        };
+        let (Some(agent), Some(cwd)) = (saved.agent.clone(), saved.cwd.clone().filter(|c| c.is_dir())) else { return false };
+        let (args, session) = crate::resume::args(&agent, saved.session.as_deref(), &cwd, &mut crate::resume::Claims::default());
+        if session.is_none() { return false; }
+        let plan = ResumePlan { args, session, cwd: cwd.clone() };
+        let Some((_, line, env, _, session)) = self.agent_launch(&saved, Some(&plan)) else { return false };
+        let Ok(spawned) = TerminalView::spawn_with(&cwd, &self.state.settings.shell, Some(&line), env) else { return false };
+        let (font, size) = self.terminal_font(cx);
+        let view = self.terminal_view(spawned, Some(&agent), font, size, window, cx);
+        view.update(cx, |v, _| v.agent_session = session);
+        let chat = self.chat_tabs.contains_key(&tab);
+        if chat { self.set_chat(tab, false, window, cx); }
+        if let Some(Tab { kind: TabKind::Terminal { view: v, .. }, .. }) = self.tabs.iter_mut().find(|t| t.id == tab) { *v = view; }
+        // The old process ends with its view (nothing else holds it now).
+        if chat { self.set_chat(tab, true, window, cx); }
+        drop(old);
         self.sync_terminals(cx);
         cx.notify();
-        Some(view)
+        true
+    }
+
+    /// After a switch of `tool`'s account: its agent tabs that read the login only when they start (Codex) start
+    /// again in their conversations, the ones at work when their turn ends. Claude Code moves by itself.
+    pub(crate) fn restart_after_switch(&mut self, tool: &str, window: &mut Window, cx: &mut Context<Self>) -> (usize, usize) {
+        if tool != "codex" { return (0, 0); }
+        let tabs: Vec<(u64, Entity<TerminalView>)> = self.tabs.iter().filter_map(|t| match &t.kind {
+            TabKind::Terminal { view, agent, .. } => {
+                let a = view.read(cx).active_agent.clone().or(agent.clone())?;
+                (crate::resume::base(&a) == tool && !view.read(cx).exited).then(|| (t.id, view.clone()))
+            }
+            _ => None,
+        }).collect();
+        let (mut now, mut later) = (0, 0);
+        for (id, view) in tabs {
+            if view.read(cx).busy { self.restart_after_turn.insert(view.read(cx).id.clone()); later += 1; }
+            else if self.restart_agent_tab(id, window, cx) { now += 1; }
+        }
+        (now, later)
     }
 
     /// Opens one remembered tab (see `saved_tab`); `plan` resumes an agent terminal's conversation.
@@ -4094,6 +4166,10 @@ impl Workspace {
             }
             // An agent finished a turn: a second opinion it gave is ready, one waiting for it goes in.
             if ev.event == "Stop" { self.review_turn_ended(&ev.terminal_id, window, cx); }
+            // Its account was switched while it worked: it starts again in its conversation now that the turn is over.
+            if ev.event == "Stop" && self.restart_after_turn.remove(&ev.terminal_id) {
+                if let Some(tab) = tab_id { cx.defer_in(window, move |ws, window, cx| { ws.restart_agent_tab(tab, window, cx); }); }
+            }
             if matches!(ev.event.as_str(), "Interrupt" | "interrupt" | "StopCancelled" | "stop_cancelled" | "session_end") { self.review_cut_short(&ev.terminal_id, cx); }
             // An agent finished a turn in this project: work out the next step right away.
             if ev.event == "Stop" {
@@ -5381,7 +5457,8 @@ fn agent_title(r: &TerminalView) -> Option<String> {
 /// A terminal for the saved session: its folder, the agent running in it (the tab's own, or one started by
 /// typing its name) and that agent's conversation.
 fn saved_terminal(r: &TerminalView, agent: Option<String>, name: Option<String>) -> crate::store::SavedTab {
-    let agent = agent.or_else(|| r.agent_session.as_ref().and(r.active_agent.clone()));
+    // An agent started by typing its name comes back too while it runs, even before its conversation is known.
+    let agent = agent.or_else(|| r.active_agent.clone().filter(|a| a != "ssh"));
     let session = r.agent_session.clone().filter(|_| agent.is_some());
     let waiting = (r.needs_attention || r.awaiting) && agent.is_some();
     crate::store::SavedTab { kind: "terminal".into(), cwd: Some(r.cwd.clone()), agent, session, name, waiting, ..Default::default() }

@@ -383,17 +383,26 @@ impl Workspace {
     pub(crate) fn switch_account(&mut self, tool: String, profile: String, cx: &mut Context<Self>) {
         if self.account_switching { return; }
         self.account_switching = true;
+        self.account_switch_to = Some((tool.clone(), profile.clone()));
         self.account_pick = false;
         cx.notify();
+        let handle = self.window;
         cx.spawn(async move |this, cx| {
             let (t, p) = (tool.clone(), profile.clone());
             let r = cx.background_spawn(async move { crate::accounts::switch(&t, &p) }).await;
-            let _ = this.update(cx, |ws, cx| {
+            super::upd(&this, handle, cx, move |ws, window, cx| {
                 ws.account_switching = false;
+                ws.account_switch_to = None;
                 match r {
                     Ok(()) => {
-                        crate::ui::toast(format!("{tool}: switched to {profile}"), cx);
-                        if let Some(tx) = &ws.companion_tx { let _ = tx.unbounded_send(Up::Note { text: format!("{tool}: switched to {profile}") }); }
+                        // Codex reads its login only when it starts: its tabs start again in their conversations.
+                        let (now, later) = ws.restart_after_switch(&tool, window, cx);
+                        let name = super::notifications::agent_name(&tool);
+                        let mut text = format!("{name}: switched to {profile}");
+                        if now > 0 { text += &format!(" · {now} tab{} restarted in {}", if now == 1 { "" } else { "s" }, if now == 1 { "its conversation" } else { "their conversations" }); }
+                        if later > 0 { text += &format!(" · {later} at work restart{} when done", if later == 1 { "s" } else { "" }); }
+                        crate::ui::toast(text.clone(), cx);
+                        if let Some(tx) = &ws.companion_tx { let _ = tx.unbounded_send(Up::Note { text }); }
                         ws.refresh_accounts(cx);
                     }
                     Err(e) => {

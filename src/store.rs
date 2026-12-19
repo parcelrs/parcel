@@ -302,6 +302,9 @@ pub struct State { pub workspaces: Vec<LocalWorkspace>, pub sort: SortMode, pub 
     /// Prompts sent from the chat, oldest first (300 at most): earlier prompts complete new ones.
     #[serde(default)] pub prompt_history: Vec<String>,
     #[serde(default)] pub account_limits: BTreeMap<String, (crate::accounts::Usage, u64)>,
+    /// Each project's own icon and stack logo as last found (project key → paths), so the sidebar shows them at
+    /// launch instead of after every folder has been read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub project_icons: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>,
     /// The Files tab's Recent section folded away.
     #[serde(default)] pub recent_folded: bool,
     /// The sort chosen in a workspace, by the same key; `sort` is the default for the others.

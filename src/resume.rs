@@ -192,10 +192,11 @@ fn resume_args(agent: &str, id: &str) -> Option<Vec<String>> {
 }
 
 /// The CLI's conversations in `cwd` written since `since` (when its agent started in the tab), newest first, for a
-/// tab whose agent never reports its own. A conversation older than the agent is another tab's or an earlier
-/// one's, not this one. Empty for the CLIs that do report theirs (Claude Code, Codex).
+/// tab whose agent never reports its own (or Codex, whose hook didn't). A conversation older than the agent is
+/// another tab's or an earlier one's, not this one. Empty for Claude Code, which always reports its own.
 pub fn candidates_in(agent: &str, cwd: &Path, since: Option<SystemTime>) -> Vec<String> {
     match base(agent).as_str() {
+        "codex" => codex_in(&codex_dir().join("sessions"), cwd, since),
         "agy" => crate::agy::latest_in(cwd, since).into_iter().collect(),
         "copilot" => crate::agent_logs::copilot_in(cwd, since),
         "opencode" => crate::agent_logs::opencode_in(cwd, since),
@@ -217,6 +218,25 @@ pub fn latest_in(agent: &str, cwd: &Path, since: Option<SystemTime>) -> Option<S
 /// folder each get their own.
 pub fn latest_free_in(agent: &str, cwd: &Path, since: Option<SystemTime>, taken: &HashSet<String>) -> Option<String> {
     candidates_in(agent, cwd, since).into_iter().find(|id| !taken.contains(id))
+}
+
+/// Agents whose tab finds its conversation by its folder when it has none: the ones that never say it, and Codex,
+/// whose hook says it but may not reach Parcel (hooks untrusted, an older Codex).
+pub fn found_by_folder(agent: &str) -> bool { reports_nothing(agent) || base(agent) == "codex" }
+
+/// Codex conversations in `cwd` written since `since`, newest first: the first line of each names its id and folder.
+fn codex_in(sessions: &Path, cwd: &Path, since: Option<SystemTime>) -> Vec<String> {
+    let mut files = vec![];
+    files_below(sessions, 4, &mut files, &|n| n.starts_with("rollout-") && n.ends_with(".jsonl"));
+    let want = cwd.to_string_lossy();
+    let mut found = changed_since(files, since);
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().take(100).filter_map(|(_, p)| {
+        let v = first_line(&p)?;
+        let meta = &v["payload"];
+        let id = meta["id"].as_str().or(meta["session_id"].as_str())?;
+        (meta["cwd"].as_str() == Some(&*want)).then(|| id.to_string())
+    }).collect()
 }
 
 /// Agents that never say which conversation they are in: their tab finds it by its folder.
@@ -422,6 +442,19 @@ mod tests {
     }
 
     fn ago(secs: u64) -> Option<SystemTime> { Some(SystemTime::now() - std::time::Duration::from_secs(secs)) }
+
+    #[test]
+    fn codex_conversations_of_a_folder_since_the_agent_started() {
+        let root = scratch("codex");
+        let meta = |id: &str, cwd: &str| format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"{cwd}\"}}}}\nmore\n");
+        put(&root.join("2026/12/20/rollout-a-new.jsonl"), &meta("new", "/w/app"), 10);
+        put(&root.join("2026/12/20/rollout-b-other.jsonl"), &meta("other", "/w/site"), 5);
+        put(&root.join("2026/12/19/rollout-c-old.jsonl"), &meta("old", "/w/app"), 4000);
+        put(&root.join("2026/12/20/rollout-d-newer.jsonl"), &meta("newer", "/w/app"), 2);
+        assert_eq!(codex_in(&root, Path::new("/w/app"), ago(600)), ["newer", "new"]);
+        assert_eq!(codex_in(&root, Path::new("/w/app"), None), ["newer", "new", "old"]);
+        assert!(found_by_folder("/usr/local/bin/codex") && found_by_folder("opencode") && !found_by_folder("claude"));
+    }
 
     #[test]
     fn folders_are_named_by_the_md5_of_their_path() {

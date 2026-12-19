@@ -104,7 +104,17 @@ impl Workspace {
     fn limit_providers(&self, usage: &crate::usage::Usage) -> Vec<(&'static str, &'static str, Vec<crate::usage::Limit>)> {
         let mut out = vec![];
         out.push(("claude", "Claude", vec![]));
-        if !usage.codex_limits.is_empty() { out.push(("codex", "Codex", usage.codex_limits.clone())); }
+        // Codex: the account in use as aisw reads it from the provider, which follows a switch at once; else what Codex
+        // last wrote in its logs, which is whichever account ran last.
+        let now = now_secs();
+        let live = self.accounts.iter().find(|a| a.tool == "codex").and_then(|a| a.usage.as_ref()).map(|u| u.at(now)).map(|u| {
+            let mut l = vec![];
+            if let Some(v) = u.five_hour_percent { l.push(crate::usage::Limit { label: "5-hour".into(), used: v, resets_at: u.five_hour_resets_at.as_deref().and_then(crate::usage::parse_time), window: Some(5 * 3600) }); }
+            if let Some(v) = u.week_percent { l.push(crate::usage::Limit { label: "Weekly".into(), used: v, resets_at: u.week_resets, window: Some(7 * 86_400) }); }
+            l
+        }).filter(|l| !l.is_empty());
+        if let Some(l) = live { out.push(("codex", "Codex", l)); }
+        else if !usage.codex_limits.is_empty() { out.push(("codex", "Codex", usage.codex_limits.clone())); }
         out
     }
 
@@ -382,6 +392,7 @@ impl Workspace {
                     line
                 }).collect();
                 let (tool, profile, active) = (acc.tool.clone(), s.profile.clone(), s.active);
+                let target = self.account_switch_to.as_ref().is_some_and(|(t, pr)| *t == tool && *pr == profile);
                 // Opened with the chevron: the account in full (the row cuts it), what the provider said, how fresh.
                 let open = self.accounts_open.contains(&format!("{tool}|{profile}"));
                 let mut details: Vec<(&'static str, String)> = vec![("Account", s.account.clone())];
@@ -392,11 +403,13 @@ impl Workspace {
                     .when(!active && !switching, |d| d.cursor_pointer().hover(|d| d.bg(p.hover_strong)).tip(if refused { "Switch to this account (the provider refuses it now)" } else { "Switch to this account" }))
                     // The account in use is marked by its own icon (a person with a check, a spinner while switching), so the
                     // right end keeps only the chevron.
-                    .child(div().pt(px(1.)).child(if active && switching { icons::spinner(13., p.muted).into_any_element() }
-                        else { Icon::new(if active { IconName::UserRoundCheck } else { IconName::UserRound }).size(px(13.)).text_color(if active { p.text } else { p.icon }).into_any_element() }))
+                    // The account being switched to shows the spinner; the one in use a green check until it's done.
+                    .child(div().pt(px(1.)).child(if target { icons::spinner(13., p.muted).into_any_element() }
+                        else { Icon::new(if active { IconName::UserRoundCheck } else { IconName::UserRound }).size(px(13.)).text_color(if active { p.success } else { p.faint }).into_any_element() }))
                     .child(v_flex().flex_1().min_w_0().gap(px(1.))
                         .child(h_flex().gap_1p5().min_w_0()
-                            .child(div().flex_shrink_0().text_size(px(ui - 1.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(s.profile.clone()))
+                            .child(div().flex_shrink_0().text_size(px(ui - 1.)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(p.text).child(s.profile.clone()))
+                            .when(active, |d| d.child(div().flex_shrink_0().px(px(5.)).rounded(px(4.)).bg(p.success.opacity(0.14)).text_size(px(ui - 3.)).text_color(p.success).child("in use")))
                             .child(div().min_w_0().truncate().text_size(px(ui - 1.5)).text_color(p.muted).child(s.account.clone())))
                         .children(lines)
                         .when(open, |d| d.child(v_flex().pt(px(3.)).gap(px(1.)).children(details.into_iter().map(|(k, v)| h_flex().gap_2().items_start().text_size(px(ui - 2.))
