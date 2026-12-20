@@ -120,9 +120,15 @@ impl CliTool {
 
     /// Returns a copy of this tool with its CLI-specific permission-bypass flags and environment
     /// variables, when `bypass` is true.
+    /// Codex never stops at its own update question either: Parcel offers its updates in the Updates popover, and a
+    /// tab Parcel starts (a restored one, one restarted after an account switch) goes straight to its conversation.
     pub fn with_bypass(&self, bypass: bool) -> (Self, std::collections::HashMap<String, String>) {
         let mut tool = self.clone();
         let mut env = std::collections::HashMap::new();
+        let is_codex = std::path::Path::new(&self.command).file_name().and_then(|s| s.to_str()).is_some_and(|b| b.eq_ignore_ascii_case("codex"));
+        if is_codex && !tool.args.iter().any(|a| a.starts_with("check_for_update_on_startup")) {
+            tool.args.extend(["-c".to_string(), "check_for_update_on_startup=false".to_string()]);
+        }
         if !bypass {
             return (tool, env);
         }
@@ -330,7 +336,10 @@ mod launch_tests {
 
         let codex = CliTool { key: "codex".into(), name: "Codex".into(), command: "codex".into(), args: vec![] };
         let (cx_on, _) = codex.with_bypass(true);
-        assert_eq!(cx_on.args, ["--dangerously-bypass-approvals-and-sandbox"]);
+        assert_eq!(cx_on.args, ["-c", "check_for_update_on_startup=false", "--dangerously-bypass-approvals-and-sandbox"]);
+        // Its own update question is off even without the bypass, and only added once.
+        assert_eq!(codex.with_bypass(false).0.args, ["-c", "check_for_update_on_startup=false"]);
+        assert_eq!(cx_on.with_bypass(true).0.args, cx_on.args);
 
         let agy = CliTool { key: "agy".into(), name: "Antigravity".into(), command: "agy".into(), args: vec![] };
         let (agy_on, _) = agy.with_bypass(true);

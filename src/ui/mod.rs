@@ -1168,6 +1168,13 @@ impl Workspace {
             let _ = this.update(cx, |ws, cx| { ws.cli_tools = tools; cx.notify(); });
             let updates = cx.background_spawn(async move { crate::cliupdate::check(&t2) }).await;
             let _ = this.update(cx, |ws, cx| { ws.cli_updates = updates; cx.notify(); });
+            // Again every few hours: a CLI released while Parcel stays open shows in Updates without a relaunch.
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(4 * 3600)).await;
+                let Ok(tools) = this.update(cx, |ws, _| ws.cli_tools.clone()) else { break };
+                let updates = cx.background_spawn(async move { crate::cliupdate::check(&tools) }).await;
+                if this.update(cx, |ws, cx| { if ws.cli_updates != updates { ws.cli_updates = updates; cx.notify(); } }).is_err() { break; }
+            }
         }).detach();
 
 
