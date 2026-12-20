@@ -140,7 +140,10 @@ fn is_parcel(path: &str) -> bool {
 
 /// An agent CLI (Claude Code, Codex…), run as its own binary or through node/bun ("node /…/bin/codex").
 fn is_agent(p: &Proc) -> bool {
-    let agents: Vec<String> = crate::agents::cli_tools().into_iter().map(|t| t.command).collect();
+    // The New menu's agents, and others started by typing their name (each runs commands its own way: in a shell,
+    // directly, or through a service of its own).
+    let mut agents: Vec<String> = crate::agents::cli_tools().into_iter().map(|t| t.command).collect();
+    agents.extend(["antigravity", "cursor", "gemini", "aider", "amp", "goose", "crush", "hermes", "kiro", "factory", "opencode-pty"].map(String::from));
     let named = |s: &str| Path::new(s).file_stem().is_some_and(|n| agents.iter().any(|a| n.to_string_lossy() == *a));
     named(&p.name) || p.args.split_whitespace().take(2).any(named)
 }
@@ -191,7 +194,9 @@ fn find_servers(listeners: Vec<(u16, u32, String)>, procs: &[Proc], cwds: &HashM
         let mut top = pid;
         for (i, a) in ancestors.iter().enumerate() {
             let Some(pr) = by_pid.get(a) else { break };
-            if is_system(&pr.name) || pr.name.contains(".app/") { break; }
+            // An agent ends the climb as a shell does: Claude Code runs commands in a shell, but Codex (and others)
+            // start them directly, and the agent's own port must not stand for the server it started.
+            if is_system(&pr.name) || pr.name.contains(".app/") || is_agent(pr) { break; }
             if is_shell(&pr.name) {
                 let script_shell = ancestors.get(i + 1).and_then(|n| by_pid.get(n)).is_some_and(|n| is_dev_tool(&n.name) && !is_agent(n));
                 if !script_shell { break; }
@@ -209,7 +214,7 @@ fn find_servers(listeners: Vec<(u16, u32, String)>, procs: &[Proc], cwds: &HashM
         if by_pid.get(&top).is_some_and(|p| is_agent(p)) { continue; }
         // Anything started from a terminal counts, whatever it is written in (a compiled binary, redis, a script);
         // otherwise (launchd, apps) only known dev tools or programs inside a project do.
-        let from_terminal = ancestors.get(own).and_then(|a| by_pid.get(a)).is_some_and(|p| is_shell(&p.name) || is_parcel(&p.name));
+        let from_terminal = ancestors.get(own).and_then(|a| by_pid.get(a)).is_some_and(|p| is_shell(&p.name) || is_parcel(&p.name) || is_agent(p));
         if !from_terminal && !in_project && !chain.filter_map(|p| by_pid.get(&p)).any(|p| is_dev_tool(&p.name)) && !is_dev_tool(&path) { continue; }
         let mut tree = vec![]; let mut stack = vec![(top, 0usize)];
         while let Some((p, depth)) = stack.pop() {
@@ -719,6 +724,33 @@ mod tests {
         assert_eq!(s.command, "pnpm dev");
         assert_eq!(s.project.as_deref(), Some("shop-site"));
         assert_eq!(s.procs.iter().map(|p| p.pid).collect::<Vec<_>>(), [5115, 5139, 5141, 5147]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Codex starts commands without a shell: Parcel → its wrapper → Codex (listening itself) → `pnpm dev` → … →
+    /// vite and an API, as on a real machine. Both servers are found, under the command Codex ran.
+    #[test]
+    fn a_server_an_agent_started_without_a_shell_is_found() {
+        let dir = std::env::temp_dir().join(format!("parcel-servers-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("apps/app")).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"insya-fatura"}"#).unwrap();
+        let procs = vec![
+            proc(54074, 1, "/Applications/Parcel.app/Contents/MacOS/Parcel", "/Applications/Parcel.app/Contents/MacOS/Parcel"),
+            proc(89480, 54074, "/bin/bash", "/bin/bash /Users/me/.parcel/bin/codex --dangerously-bypass-approvals-and-sandbox"),
+            proc(89528, 89480, "/opt/homebrew/lib/node_modules/@openai/codex/vendor/aarch64-apple-darwin/bin/codex", "codex resume abc"),
+            proc(14284, 89528, "pnpm", "pnpm dev"),
+            proc(14288, 14284, "/Users/me/Library/pnpm/.tools/pnpm/bin/pnpm", "pnpm -r --parallel dev"),
+            proc(14367, 14288, "node", "node /fatura/node_modules/.bin/turbo dev"),
+            proc(14448, 14367, "pnpm", "pnpm dev"),
+            proc(14579, 14448, "node", "node /fatura/apps/app/node_modules/vite/bin/vite.js"),
+            proc(14517, 14448, "node", "node /fatura/apps/api/node_modules/.bin/tsx watch"),
+            proc(31641, 14517, "node", "node /fatura/apps/api/dist/dev/server.mjs"),
+        ];
+        let cwds: HashMap<u32, PathBuf> = [(89528, dir.clone()), (14579, dir.join("apps/app")), (31641, dir.clone())].into();
+        let listeners = vec![(54599, 89528, procs[2].name.clone()), (3000, 14579, "node".to_string()), (3002, 31641, "node".to_string())];
+        let found = find_servers(listeners, &procs, &cwds);
+        assert_eq!(found.iter().map(|s| s.port).collect::<Vec<_>>(), [3000, 3002]);
+        assert!(found.iter().all(|s| s.command == "pnpm dev" && s.procs.first().map(|p| p.pid) == Some(14284)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
