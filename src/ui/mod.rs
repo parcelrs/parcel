@@ -1163,7 +1163,15 @@ impl Workspace {
 
         // CLI tools available in the login shell, for terminal tabs.
         cx.spawn(async move |this, cx| {
-            let tools = cx.background_spawn(async { crate::agents::installed(&crate::agents::cli_tools()) }).await;
+            // The login shell can take long at launch (the tabs coming back load the machine) and the look gives up
+            // after a while: an empty answer is asked again, a little later each time, rather than leaving the New
+            // menu without agents until the next launch.
+            let mut tools = vec![];
+            for wait in [0u64, 10, 30, 60, 120] {
+                if wait > 0 { cx.background_executor().timer(std::time::Duration::from_secs(wait)).await; }
+                tools = cx.background_spawn(async { crate::agents::installed(&crate::agents::cli_tools()) }).await;
+                if !tools.is_empty() { break; }
+            }
             let t2 = tools.clone();
             let _ = this.update(cx, |ws, cx| { ws.cli_tools = tools; cx.notify(); });
             let updates = cx.background_spawn(async move { crate::cliupdate::check(&t2) }).await;
