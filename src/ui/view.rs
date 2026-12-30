@@ -20,7 +20,7 @@ pub(super) const CHILD_ML: f32 = 11.;
 const BOTTOM_H: f32 = 44.;
 /// How far the front deck strip shows above the center card, and how much higher each deeper one sits.
 const DECK_EDGE: f32 = 26.;
-const DECK_STEP: f32 = 9.;
+const DECK_STEP: f32 = 14.;
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2856,7 +2856,7 @@ impl Workspace {
                     .when(c.count > 1, |d| d.child(div().flex_shrink_0().text_size(px((ui - 2.).max(10.))).text_color(p.muted).child(c.count.to_string())))
                     .child(if c.rank == 1 { icons::spinner(10., p.muted) } else { div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot) }))
             } else {
-                surface.child(div().absolute().top(px(4.)).right(px(14.)).size(px(6.)).rounded_full().bg(dot))
+                surface.child(div().absolute().top(px((DECK_STEP - 6.) / 2.)).right(px(14.)).size(px(6.)).rounded_full().bg(dot))
             };
             let (key, hkey, tab) = (c.key.clone(), c.key.clone(), c.tab);
             let inset = px(12. * (kf + 1.));
