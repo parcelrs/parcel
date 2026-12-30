@@ -258,6 +258,18 @@ pub enum FileOrigin { Local(PathBuf), Remote { tab: u64, path: String } }
 
 pub struct FileTab { pub origin: FileOrigin, pub title: String, pub editor: Entity<EditorState>, pub save: document::SaveState, pub rich: bool }
 
+/// The file a page's picture is: `assets/banner.png` stands next to the page. `None` for an address elsewhere.
+fn picture_beside(folder: &Path, src: &str) -> Option<PathBuf> {
+    let name = src.split(['?', '#']).next().unwrap_or_default();
+    // A scheme (`https:`), not a Windows drive.
+    if name.is_empty() || src.starts_with("//") || src.split_once(':').is_some_and(|(s, _)| s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric())) { return None; }
+    Some(folder.join(crate::percent_decode(name)))
+}
+
+pub(crate) fn page_picture(folder: &Path, src: &gpui::SharedUri) -> gpui::ImageSource {
+    match picture_beside(folder, src.as_ref()) { Some(path) => path.into(), None => src.clone().into() }
+}
+
 /// Files with a rendered view (Markdown, HTML) next to their source.
 pub(crate) fn has_rich_view(name: &str) -> Option<&'static str> {
     match name.rsplit('.').next().map(|e| e.to_lowercase()).as_deref() { Some("md" | "markdown" | "mdx") => Some("markdown"), Some("html" | "htm") => Some("html"), _ => None }
@@ -6200,6 +6212,21 @@ impl Workspace {
         cx.notify();
     }
 
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::picture_beside;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_pages_own_pictures_are_found_beside_it() {
+        let at = |src: &str| picture_beside(Path::new("/p"), src);
+        assert_eq!(at("assets/banner.png"), Some(PathBuf::from("/p/assets/banner.png")));
+        assert_eq!(at("./a%20b.svg?raw=true#x"), Some(PathBuf::from("/p/./a b.svg")));
+        assert_eq!(at("50%é.png"), Some(PathBuf::from("/p/50%é.png")));
+        for elsewhere in ["https://x.y/a.png", "//x.y/a.png", "data:image/png;base64,AA", "", "#top"] { assert_eq!(at(elsewhere), None, "{elsewhere}"); }
+    }
 }
 
 #[cfg(test)]

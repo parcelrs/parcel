@@ -2612,7 +2612,11 @@ impl Workspace {
                 let body = if rich {
                     let text = f.editor.read(cx).value().to_string();
                     let id = SharedString::from(format!("rich-{tab_id}"));
-                    let view = if rich_kind == Some("html") { gpui_component::text::TextView::html(id, text) } else { gpui_component::text::TextView::markdown(id, text) };
+                    let folder = match &f.origin { FileOrigin::Local(path) => path.parent().map(Path::to_path_buf), FileOrigin::Remote { .. } => None };
+                    // Asking for pictures ourselves turns off those written into the text itself; such a file keeps them.
+                    let inline = text.contains("data:image/");
+                    let view = if rich_kind == Some("html") { gpui_base::TextView::html(id, text) } else { gpui_base::TextView::markdown(id, text) };
+                    let view = match folder { Some(folder) if !inline => view.image_source(move |src| super::page_picture(&folder, src)), _ => view };
                     div().id("rich-scroll").flex_1().min_h_0().overflow_y_scroll().overflow_x_hidden().child(div().max_w(px(860.)).px_8().py_6().text_size(px(ui + 1.)).child(view.selectable(true))).into_any_element()
                 } else {
                     div().flex_1().min_h_0().child(Editor::new(&f.editor).bordered(false).appearance(false).h_full().font_family(self.mono_font(cx)).text_size(px(self.state.settings.editor_font_size))).into_any_element()

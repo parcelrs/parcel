@@ -5472,6 +5472,7 @@ dependencies = [
  "dirs 6.0.0",
  "futures",
  "globset",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
