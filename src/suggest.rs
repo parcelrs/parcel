@@ -78,8 +78,9 @@ pub fn next_steps(last_reply: &str, turkish: bool) -> Vec<&'static str> {
 }
 
 /// The rest of what is being typed, to show faintly after it and take with Tab: the rest of an earlier prompt
-/// that starts the same way, else the rest of the word being typed from the words around (the conversation,
-/// file names, earlier prompts), the most frequent first. None when nothing fits well.
+/// that starts the same way, else the words that usually follow the last ones in earlier prompts, else the rest of
+/// the word being typed from the words around (the conversation, file names, earlier prompts), the most frequent
+/// first. None when nothing fits well.
 pub fn complete(typed: &str, history: &[String], vocab: &[String]) -> Option<String> {
     if typed.trim().chars().count() < 2 || typed.starts_with('/') || typed.ends_with('\n') { return None; }
     let low = typed.to_lowercase();
@@ -89,6 +90,7 @@ pub fn complete(typed: &str, history: &[String], vocab: &[String]) -> Option<Str
             return Some(p[typed.len()..].to_string());
         }
     }
+    if let Some(p) = phrase(typed, history) { return Some(p); }
     // The word under the cursor.
     if typed.ends_with(char::is_whitespace) { return None; }
     let start = typed.rfind(|c: char| c.is_whitespace() || "\"'`(".contains(c)).map(|i| i + 1).unwrap_or(0);
@@ -103,6 +105,56 @@ pub fn complete(typed: &str, history: &[String], vocab: &[String]) -> Option<Str
     let best = counts.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.len().cmp(&a.0.len())))?.0;
     // Keep what was typed (its case), add the rest.
     best.char_indices().nth(word.chars().count()).map(|(i, _)| best[i..].to_string())
+}
+
+/// How the person usually goes on after the words just typed, wherever in a prompt they come: up to three words back
+/// are looked for (the longest run that is known wins), and as many follow as earlier prompts agree on.
+fn phrase(typed: &str, history: &[String]) -> Option<String> {
+    let mut before: Vec<String> = typed.split_whitespace().map(str::to_lowercase).collect();
+    let part = if typed.ends_with(char::is_whitespace) { String::new() } else { before.pop()? };
+    let prompts: Vec<(Vec<&str>, Vec<String>)> = history.iter().rev().map(|p| { let w: Vec<&str> = p.split_whitespace().take(120).collect(); let low = w.iter().map(|x| x.to_lowercase()).collect(); (w, low) }).collect();
+    for k in (1..=before.len().min(3)).rev() {
+        let ctx = &before[before.len() - k..];
+        // Where it was said, the newest prompt first: (prompt, the word that follows).
+        let mut at: Vec<(usize, usize)> = vec![];
+        for (p, (_, low)) in prompts.iter().enumerate() {
+            for i in k..low.len() { if low[i - k..i] == *ctx && low[i].starts_with(&part) && low[i].len() > part.len() { at.push((p, i)); } }
+        }
+        // One word alone says little: it takes two prompts that agree.
+        let least = if k == 1 { 2 } else { 1 };
+        let mut said: Vec<&str> = vec![];
+        for n in 0..6 {
+            let mut best: Option<(&str, usize)> = None;
+            for &(p, i) in &at {
+                let Some(w) = prompts[p].1.get(i + n) else { continue };
+                let c = at.iter().filter(|&&(q, j)| prompts[q].1.get(j + n) == Some(w)).count();
+                if best.is_none_or(|(_, most)| c > most) { best = Some((w, c)); }
+            }
+            let Some((w, c)) = best else { break };
+            if c < least || (c == 1 && n >= 5) { break; }
+            at.retain(|&(p, i)| prompts[p].1.get(i + n).is_some_and(|x| x == w));
+            let (p, i) = at[0];
+            said.push(prompts[p].0[i + n]);
+            if w.ends_with(['.', '!', '?', ':']) { break; }
+        }
+        if said.is_empty() { continue; }
+        let all = said.join(" ");
+        return all.char_indices().nth(part.chars().count()).map(|(i, _)| all[i..].to_string());
+    }
+    None
+}
+
+/// What stands in the empty field, for Tab to take: an answer when the agent asks or something failed, else what the
+/// person says most (three times at least, a few words), else the first of `next_steps`.
+pub fn likely_next(last_reply: &str, said: &[String], turkish: bool) -> Option<String> {
+    let first = *next_steps(last_reply, turkish).first()?;
+    if ["Yes, go ahead", "Evet, devam et", "Fix it", "Düzelt"].contains(&first) { return Some(first.into()); }
+    let mut best: Option<(&String, usize)> = None;
+    for s in said.iter().rev().filter(|s| (2..=40).contains(&s.trim().chars().count()) && !s.starts_with('/') && !s.contains('\n')) {
+        let c = said.iter().filter(|x| x.trim().to_lowercase() == s.trim().to_lowercase()).count();
+        if c >= 3 && best.is_none_or(|(_, most)| c > most) { best = Some((s, c)); }
+    }
+    Some(best.map(|(s, _)| s.trim().to_string()).unwrap_or_else(|| first.into()))
 }
 
 #[cfg(test)]
@@ -127,6 +179,25 @@ mod tests {
         let v: Vec<String> = vec!["see src/ui/chat_view.rs and transcript.rs".into(), "transcript parsing".into()];
         assert_eq!(complete("look at transc", &h, &v).as_deref(), Some("ript"));
         assert_eq!(complete("look at ", &h, &v), None);
+    }
+    #[test]
+    fn goes_on_the_way_earlier_prompts_did() {
+        let h: Vec<String> = ["fix the login page and run the tests", "please run the tests on the server", "now check the login page"].map(String::from).into();
+        assert_eq!(complete("then run ", &h, &[]).as_deref(), Some("the tests"));
+        assert_eq!(complete("ok run the te", &h, &[]).as_deref(), Some("sts on the server"));
+        // One word seen once isn't enough to guess from.
+        assert_eq!(complete("I now ", &h, &[]), None);
+        let tr: Vec<String> = ["değişiklikleri commitle ve pushla", "hepsini commitle ve pushla"].map(String::from).into();
+        assert_eq!(complete("şimdi commitle ", &tr, &[]).as_deref(), Some("ve pushla"));
+        assert_eq!(complete("Şimdi Commitle v", &tr, &[]).as_deref(), Some("e pushla"));
+    }
+    #[test]
+    fn the_empty_field_guesses_what_is_said_most() {
+        let said: Vec<String> = ["devam et", "Devam et", "hata var", "devam et"].map(String::from).into();
+        assert_eq!(likely_next("Tamam, eklendi.", &said, true).as_deref(), Some("devam et"));
+        assert_eq!(likely_next("Bunu da ekleyeyim mi?", &said, true).as_deref(), Some("Evet, devam et"));
+        assert_eq!(likely_next("Done.", &said[2..], false).as_deref(), Some("Run the tests"));
+        assert_eq!(likely_next("", &said, true), None);
     }
     #[test]
     #[cfg(target_os = "macos")]

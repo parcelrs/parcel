@@ -682,6 +682,10 @@ pub(crate) struct ChatView {
     /// text it completes, so it stays while the next letters follow it.
     ghost: Option<String>,
     ghost_full: Option<String>,
+    /// What the empty field guesses (Tab takes it).
+    guess: Option<String>,
+    /// What the empty field says now.
+    hint: SharedString,
     /// A misspelled last word and its correction (Tab takes it).
     spell: Option<(std::ops::Range<usize>, String)>,
     _subs: Vec<Subscription>,
@@ -712,7 +716,7 @@ impl ChatView {
             reveal_after: None, anchor: Rc::new(Cell::new(None)), behind: false,
         });
         let mode = screen_mode(&term.read(cx).screen_text(12), &agent);
-        let me = ChatView { last_read: None, was_shown: false, looked_up: None, ws, tab, term, agent, input, log, attachments: vec![], history: vec![], recalled: None, ghost: None, ghost_full: None, spell: None, mode, mode_at: Instant::now(), state,
+        let me = ChatView { last_read: None, was_shown: false, looked_up: None, ws, tab, term, agent, input, log, attachments: vec![], history: vec![], recalled: None, ghost: None, ghost_full: None, guess: None, hint: SharedString::default(), spell: None, mode, mode_at: Instant::now(), state,
             menu: None, menu_closed: Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now), lightbox: None, drop_paths: None, _subs: subs };
         Self::start_refresh(cx);
         me
@@ -1011,6 +1015,23 @@ fn start_dictation() {
     }
 }
 
+/// `rest` drawn right after the text of `input` while the caret stands at its end, cut where the field ends. Painted
+/// after the field, so it sits by the letters of this very frame.
+fn ghost_after(input: Entity<TextareaState>, rest: String, color: Hsla) -> impl IntoElement {
+    // As large as the field's own letters (`small`).
+    div().absolute().top_0().left_0().size_full().text_sm().child(canvas(|_, _, _| {}, move |b, _, window, cx| {
+        let at = { let i = input.read(cx); let end = i.value().len(); if i.selected_range() != (end..end) { return; } i.range_to_bounds(&(end..end)) };
+        let Some(at) = at else { return };
+        let one: SharedString = format!("{}  ⇥", rest.split_whitespace().collect::<Vec<_>>().join(" ")).into();
+        let one = if rest.starts_with(' ') { format!(" {one}").into() } else { one };
+        let style = window.text_style();
+        let run = TextRun { len: one.len(), font: style.font(), color, background_color: None, underline: None, strikethrough: None };
+        let line = window.text_system().shape_line(one, style.font_size.to_pixels(window.rem_size()), &[run], None);
+        let clip = Bounds::from_corners(at.origin, point(b.right() - px(8.), at.bottom()));
+        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| { let _ = line.paint(at.origin, at.size.height, TextAlign::Left, None, window, cx); });
+    }).size_full())
+}
+
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(cx.theme());
@@ -1044,6 +1065,13 @@ impl Render for ChatView {
         let next_steps: Vec<&'static str> = if value.is_empty() && self.attachments.is_empty() && !busy && !exited && !self.state.waiting {
             crate::suggest::next_steps(&last_reply, crate::suggest::prefers_turkish(&history))
         } else { vec![] };
+        // With nothing typed the field itself says the likeliest of them, for Tab to take.
+        self.guess = if next_steps.is_empty() { None } else {
+            let said: Vec<String> = self.log.read(cx).rows.iter().rev().filter(|r| r.msg.role == "user").take(60).map(|r| r.msg.text.clone()).collect::<Vec<_>>().into_iter().rev().collect();
+            crate::suggest::likely_next(&last_reply, &said, crate::suggest::prefers_turkish(&history))
+        };
+        let hint: SharedString = match &self.guess { Some(g) => format!("{g}   ⇥").into(), None => "Message the agent…".into() };
+        if self.hint != hint { self.hint = hint.clone(); self.input.update(cx, |i, cx| i.set_placeholder(hint, window, cx)); }
 
         let log = AnyView::from(self.log.clone()).cached(StyleRefinement::default().flex_1().min_h_0().min_w_0().w_full());
 
@@ -1123,7 +1151,7 @@ impl Render for ChatView {
                         let m = &ev.keystroke.modifiers;
                         if ev.keystroke.key != "tab" || m.shift || m.control || m.alt || m.platform { return; }
                         if v.spell.is_some() { v.apply_spell(window, cx); cx.stop_propagation(); return; }
-                        let Some(g) = v.ghost.take() else { return };
+                        let Some(g) = v.ghost.take().or_else(|| v.guess.take()) else { return };
                         let text = format!("{}{g}", v.input.read(cx).value());
                         v.ghost_full = None;
                         v.set_text(&text, window, cx);
@@ -1149,19 +1177,17 @@ impl Render for ChatView {
                                 .tip("Send this")
                                 .child(s.clone())
                                 .on_click(cx.listener(move |v, _, window, cx| { v.set_text(&s, window, cx); v.send(window, cx); })) }))))
-                    // The rest of what is being typed: Tab takes it.
-                    .when_some(self.ghost.clone(), |d, g| d.child(h_flex().px(px(10.)).pt(px(7.)).gap_1p5().min_w_0().text_size(px(small))
-                        .child(div().flex_shrink_0().px_1().rounded(px(4.)).border_1().border_color(p.border).text_color(p.faint).child("Tab"))
-                        .child(div().min_w_0().truncate().text_color(p.faint).child(format!("…{}", g.trim_end())))))
                     // A misspelled word: Tab (or a click) puts the correction in.
                     .when_some(self.spell.clone(), |d, (range, fix)| { let wrong = value[range.clone()].to_string(); d.child(h_flex().id("chat-spell").px(px(10.)).pt(px(7.)).gap_1p5().min_w_0().text_size(px(small)).cursor_pointer()
                         .child(div().flex_shrink_0().px_1().rounded(px(4.)).border_1().border_color(p.border).text_color(p.faint).child("Tab"))
                         .child(div().flex_shrink_0().text_color(p.faint).line_through().child(wrong))
                         .child(div().min_w_0().truncate().text_color(p.text).child(fix))
                         .on_click(cx.listener(|v, _, window, cx| v.apply_spell(window, cx)))) })
-                    .child(div().w_full().min_w_0().px(px(4.)).pt(px(4.)).text_size(px(ui)).cursor_text()
+                    .child(div().relative().w_full().min_w_0().px(px(4.)).pt(px(4.)).text_size(px(ui)).cursor_text()
                         .child(Textarea::new(&self.input).small().appearance(false)
-                            .on_paste(move |item, window, cx| this.upgrade().is_some_and(|v| v.update(cx, |v, cx| v.paste(item, window, cx))))))
+                            .on_paste(move |item, window, cx| this.upgrade().is_some_and(|v| v.update(cx, |v, cx| v.paste(item, window, cx)))))
+                        // The rest of what is being typed, faintly after the caret: Tab takes it.
+                        .children(self.ghost.clone().filter(|_| focused).map(|g| ghost_after(self.input.clone(), g, p.faint))))
                     .child(toolbar))
                 .into_any_element()
         };
