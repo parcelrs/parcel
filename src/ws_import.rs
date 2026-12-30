@@ -139,7 +139,9 @@ fn sqlite_value(db: &Path, sql: &str) -> Option<String> {
         let side = PathBuf::from(format!("{}{suffix}", db.display()));
         if side.is_file() { let _ = std::fs::copy(&side, tmp.join(format!("db.sqlite{suffix}"))); }
     }
-    let out = Command::new("sqlite3").args(["-readonly", &copy.to_string_lossy(), sql]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok();
+    // Not `-readonly`: a database in WAL mode whose app is closed (Cursor, VS Code) has no `-shm` file, and can only be
+    // opened by making one. This is our own copy, so writing beside it is fine.
+    let out = Command::new("sqlite3").args([&*copy.to_string_lossy(), sql]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok();
     let _ = std::fs::remove_dir_all(&tmp);
     let out = out?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string()).filter(|s| !s.is_empty())
@@ -419,6 +421,21 @@ pub fn scan_folder(root: &Path) -> Option<Source> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// An editor's database is in WAL mode, and its `-wal` and `-shm` files are gone once the editor has quit.
+    #[test]
+    fn reads_a_wal_database_whose_app_has_quit() {
+        if !Command::new("sqlite3").arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) { return; }
+        let dir = std::env::temp_dir().join(format!("parcel-wal-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.vscdb");
+        assert!(Command::new("sqlite3").arg(&db).arg("PRAGMA journal_mode=WAL; CREATE TABLE ItemTable (key TEXT, value TEXT); INSERT INTO ItemTable VALUES ('k', 'found');")
+            .stdin(Stdio::null()).stdout(Stdio::null()).status().unwrap().success());
+        // The system's sqlite3 leaves them behind (empty); an editor doesn't.
+        for side in ["state.vscdb-wal", "state.vscdb-shm"] { let _ = std::fs::remove_file(dir.join(side)); }
+        let value = sqlite_value(&db, "SELECT value FROM ItemTable WHERE key='k'");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(value.as_deref(), Some("found"));
+    }
     #[test]
     fn parses_super_engineering_workspaces_with_their_main_folders() {
         let v = serde_json::json!({"workspaces": [{"id": "w1", "title": "Apps", "icon": {"kind": "emoji", "text": "🌎"}, "sections": [{"projects": [
