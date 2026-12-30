@@ -14,6 +14,7 @@ mod git;
 mod github;
 mod goal;
 mod limit_history;
+mod moved;
 mod notes;
 mod resume;
 mod agy;

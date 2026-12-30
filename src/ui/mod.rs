@@ -1252,6 +1252,8 @@ impl Workspace {
                 cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
                 let alive = this.update(cx, |ws, cx| {
                     let mut changed = std::mem::take(&mut ws.wt_pending);
+                    // A project's folder renamed or moved outside Parcel: its tabs go along before anything is listed again.
+                    if ws.follow_moved_folders(cx) { changed = true; }
                     for root in ws.projects.iter().filter_map(|p| p.key.strip_prefix("dir:").map(PathBuf::from)).collect::<Vec<_>>() {
                         let now = git::worktrees_stamp(&root);
                         match ws.wt_stamps.insert(root, now.clone()) { Some(before) if before != now => changed = true, _ => {} }
@@ -1689,6 +1691,7 @@ impl Workspace {
     /// a time, and replaces it when done. `switching`: the workspace was just chosen; one read in full a
     /// little while ago isn't read again, and the read waits a moment so swiping past a workspace costs nothing.
     fn rebuild_list(&mut self, switching: bool, cx: &mut Context<Self>) {
+        self.follow_moved_folders(cx);
         self.projects_generation += 1; let generation = self.projects_generation;
         let wkey = self.order_key();
         // Something changed outside a switch: what other workspaces showed may be stale too.
@@ -1790,6 +1793,69 @@ impl Workspace {
         }
         if let Some((key, tab)) = pending { self.bring_to_front(key, tab, prev, cx); }
         cx.notify();
+    }
+
+    /// A project whose folder was renamed or moved (in Finder, a terminal, an agent) stays the same project: its place,
+    /// name, settings, tabs and terminals go with it. Without this it would leave the list and its terminals would show
+    /// in other projects. True when something moved.
+    fn follow_moved_folders(&mut self, cx: &mut Context<Self>) -> bool {
+        let (mut moves, mut learned): (Vec<(PathBuf, PathBuf)>, bool) = (vec![], false);
+        for f in self.folders_of(None) {
+            let key = f.display().to_string();
+            match crate::moved::stamp(&f) {
+                Some(s) => if self.state.folder_ids.get(&key) != Some(&s) { self.state.folder_ids.insert(key, s); learned = true; },
+                None if f.exists() => {}
+                None => if let Some(to) = self.state.folder_ids.get(&key).and_then(|s| crate::moved::find(&f, s)) { moves.push((f, to)); },
+            }
+        }
+        if moves.is_empty() { if learned { self.save_state(); } return false; }
+        // A folder before the ones inside it.
+        moves.sort_by_key(|(f, _)| f.as_os_str().len());
+        for (from, to) in &moves {
+            self.state.projects = self.manual.clone();
+            self.state.folder_moved(from, to);
+            self.manual = self.state.projects.clone();
+            let (a, b) = (from.to_string_lossy().to_string(), to.to_string_lossy().to_string());
+            let key = |k: &str| crate::moved::retext(k, &a, &b).unwrap_or_else(|| k.to_string());
+            let path = |p: &PathBuf| file_ops::rebase(p, from, to).unwrap_or_else(|| p.clone());
+            for t in &mut self.tabs {
+                match &mut t.kind {
+                    TabKind::Terminal { view, .. } => { let new = path(&view.read(cx).cwd); view.update(cx, |v, _| v.cwd = new); }
+                    TabKind::Home { root, .. } => *root = path(root),
+                    TabKind::Changes(c) => c.root = path(&c.root),
+                    TabKind::Graph(g) => g.root = path(&g.root),
+                    TabKind::Diff { path: p, .. } => *p = path(p),
+                    TabKind::Deploy(d) => d.dir = path(&d.dir),
+                    TabKind::Remote(r) => r.project_root = r.project_root.as_ref().map(&path),
+                    _ => {}
+                }
+            }
+            for t in &self.bottom_terms { let new = path(&t.read(cx).cwd); t.update(cx, |v, _| v.cwd = new); }
+            for (k, t) in &mut self.closed_tabs {
+                *k = k.as_deref().map(&key);
+                t.cwd = t.cwd.as_ref().map(&path);
+                t.path = t.path.as_ref().map(&path);
+                t.project = t.project.as_deref().map(&key);
+            }
+            for k in self.tab_homes.borrow_mut().values_mut() { *k = key(k); }
+            self.last_tab = std::mem::take(&mut self.last_tab).into_iter().map(|(k, v)| (key(&k), v)).collect();
+            self.expanded = std::mem::take(&mut self.expanded).iter().map(|k| key(k)).collect();
+            self.selected = self.selected.as_deref().map(&key);
+            self.project_cache = std::mem::take(&mut self.project_cache).into_iter().map(|(k, (g, mut p))| {
+                p.key = key(&p.key);
+                p.root = path(&p.root);
+                for w in &mut p.worktrees { w.path = path(&w.path); }
+                (key(&k), (g, p))
+            }).collect();
+            for p in &mut self.projects { p.key = key(&p.key); p.root = path(&p.root); for w in &mut p.worktrees { w.path = path(&w.path); } }
+            self.running_cmds = std::mem::take(&mut self.running_cmds).into_iter().map(|((d, c), v)| ((path(&d), c), v)).collect();
+        }
+        // Open files and the tree, and everything saved.
+        self.moved_paths(&moves, cx);
+        self.known_cache.borrow_mut().clear();
+        self.rebuild_known();
+        if self.current().is_some_and(|p| moves.iter().any(|(_, to)| p.root.starts_with(to))) { self.refresh_project(cx); }
+        true
     }
 
     /// The current workspace's own id, as in `KnownProject::ws_id`.
@@ -5461,6 +5527,8 @@ fn plan_resumes(jobs: Vec<Option<(String, Option<String>, PathBuf)>>) -> Vec<Opt
     // Every tab gets its own conversation back, even with several tabs of one CLI in one folder.
     let mut claims = crate::resume::Claims::new(jobs.iter().flatten().filter_map(|(a, id, _)| Some((a.as_str(), id.as_deref()?))));
     jobs.into_iter().map(|job| job.map(|(agent, id, cwd)| {
+        // Its folder was renamed or moved: the conversation is still kept under the old name, where it can't be resumed.
+        if let Some(id) = id.as_deref().filter(|id| cwd.is_dir() && crate::resume::folder(&agent, id, &cwd).is_none()) { let _ = crate::resume::move_conversation(&agent, id, &cwd); }
         let (args, session) = crate::resume::args(&agent, id.as_deref(), &cwd, &mut claims);
         let cwd = session.as_deref().and_then(|id| crate::resume::folder(&agent, id, &cwd)).unwrap_or(cwd);
         ResumePlan { args, session, cwd }

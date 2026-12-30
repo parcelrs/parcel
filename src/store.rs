@@ -277,6 +277,8 @@ pub enum ProjectFilter { #[default] All, Open, Agents, Servers }
 pub struct State { pub workspaces: Vec<LocalWorkspace>, pub sort: SortMode, pub project_filter: ProjectFilter,
     /// Day (since epoch) of the last automatic update check.
     pub update_ping_day: u64,
+    /// What each project's folder is known by on its disk (see `moved`), to find it when it was renamed.
+    #[serde(default)] pub folder_ids: BTreeMap<String, String>,
     /// Skipped versions by tool key ("app" for Parcel itself).
     pub skipped_updates: BTreeMap<String, String>,
     /// Chosen ship target per project root: "conn:<id>" or "deploy:<id>".
@@ -371,6 +373,24 @@ impl State {
             if self.ws_sort.get(&k).copied().unwrap_or(self.sort) == SortMode::Manual { self.ws_sort.insert(k, SortMode::Own); }
         }
     }
+    /// Everything kept about the folder `from` (its place in the lists, name, order, marks, open tabs) goes to `to`.
+    /// What imports remember of their own source stays, as do the prompts that were written.
+    pub fn folder_moved(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        let Ok(mut v) = serde_json::to_value(&*self) else { return };
+        if let Some(map) = v.as_object_mut() {
+            for (k, x) in map.iter_mut() {
+                if k != "imported_folders" && k != "prompt_history" { crate::moved::retext_all(x, &from.to_string_lossy(), &to.to_string_lossy()); }
+            }
+        }
+        let Ok(mut new) = serde_json::from_value::<Self>(v) else { return };
+        // The new place may have been added by hand already.
+        fn once<T: PartialEq>(list: &mut Vec<T>) { let mut i = 0; while i < list.len() { if list[..i].contains(&list[i]) { list.remove(i); } else { i += 1; } } }
+        once(&mut new.projects);
+        for w in &mut new.workspaces { once(&mut w.folders); }
+        for l in new.project_order.values_mut().chain(new.recent_files.values_mut()) { once(l); }
+        *self = new;
+    }
+
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(dir());
         if let Ok(json) = serde_json::to_string_pretty(self) { let _ = crate::local::write_atomic(&dir().join("state.json"), json.as_bytes()); }
@@ -489,6 +509,26 @@ mod activity_tests {
         let back: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.fronts, vec![("proj-a".to_string(), 2), ("wt:/w/b".to_string(), 0)]);
     }
+    #[test]
+    fn a_renamed_folder_keeps_its_place_and_its_tabs() {
+        let (old, new) = (PathBuf::from("/w/shop"), PathBuf::from("/w/market"));
+        let mut s = State { projects: vec![old.clone(), "/w/shopping".into()], ..Default::default() };
+        s.workspaces.push(LocalWorkspace { id: "1".into(), name: "Work".into(), folders: vec!["/w/api".into(), old.clone(), new.clone()], icon: None });
+        s.project_names.insert("dir:/w/shop".into(), "Shop".into());
+        s.project_order.insert("".into(), vec!["dir:/w/shop".into(), "dir:/w/shopping".into()]);
+        s.folder_ids.insert("/w/shop".into(), "7:9".into());
+        s.session.tabs.push(SavedTab { kind: "terminal".into(), cwd: Some("/w/shop/src".into()), project: Some("dir:/w/shop".into()), ..Default::default() });
+        s.session.fronts.push(("dir:/w/shop".into(), 0));
+        s.folder_moved(&old, &new);
+        assert_eq!(s.projects, vec![new.clone(), "/w/shopping".into()]);
+        assert_eq!(s.workspaces[0].folders, vec![PathBuf::from("/w/api"), new.clone()]);
+        assert_eq!(s.project_names.get("dir:/w/market").map(String::as_str), Some("Shop"));
+        assert_eq!(s.project_order[""], ["dir:/w/market", "dir:/w/shopping"]);
+        assert_eq!(s.folder_ids.get("/w/market").map(String::as_str), Some("7:9"));
+        assert_eq!((s.session.tabs[0].cwd.as_deref(), s.session.tabs[0].project.as_deref()), (Some(std::path::Path::new("/w/market/src")), Some("dir:/w/market")));
+        assert_eq!(s.session.fronts, vec![("dir:/w/market".to_string(), 0)]);
+    }
+
     #[test]
     fn uses_stamped_together_at_launch_fall_back_to_their_last_conversation() {
         let mut a: BTreeMap<String, u64> = [("a", 1000), ("b", 1000), ("c", 1000), ("d", 900), ("e", 1200)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
