@@ -126,7 +126,7 @@ impl Workspace {
         let tools = self.cli_tools.iter().filter(|t| t.key != "ssh").map(|t| t.command.clone()).collect();
         let workspaces = self.workspace_entries().into_iter().map(|e| e.1).collect();
         let awake = crate::awake::supported().then(|| crate::companion::AwakeInfo { on: self.state.settings.keep_awake, holding: crate::awake::holding(), ready: crate::awake::ready() });
-        (PhoneState { agents, projects, tools, workspaces, accounts: self.accounts.clone(), awake }, icons)
+        (PhoneState { agents, projects, tools, workspaces, accounts: self.accounts.clone(), switching: self.account_switch_to.as_ref().map(|(t, p)| format!("{t}|{p}")), awake }, icons)
     }
 
     fn companion_push(&mut self, cx: &mut Context<Self>) {
@@ -274,38 +274,26 @@ impl Workspace {
 }
 
 impl Workspace {
-    /// Reads which account each agent uses (and its limits) in the background; nothing without aisw.
-    /// A tool whose account in use is near a limit (5-hour at 90 %, week at 95 %) moves to the saved account
-    /// with the most left, as last seen: limits whose window has reset since count as unused, an account never
-    /// seen counts as half left. Only when that one clearly has more, and once per tool in ten minutes.
+    /// A tool whose account in use is near a limit moves to the saved account with the most left (see
+    /// `ToolAccounts::next`), once per tool in ten minutes. An account chosen by hand stays until it is used up.
+    /// The saved accounts are read again first when what is known of them isn't fresh: one that has reset, or was
+    /// signed in to again, must be seen as it is now.
     fn auto_switch_accounts(&mut self, cx: &mut Context<Self>) {
-        static LAST: std::sync::Mutex<Option<std::collections::HashMap<String, std::time::Instant>>> = std::sync::Mutex::new(None);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let left = |u: &crate::accounts::Usage| (100. - u.five_hour_percent.unwrap_or(0.)).min(100. - u.week_percent.unwrap_or(0.));
         for t in self.accounts.clone() {
-            let Some(u) = &t.usage else { continue };
-            let near = u.five_hour_percent.is_some_and(|v| v >= 90.) || u.week_percent.is_some_and(|v| v >= 95.);
-            if !near || t.saved.len() < 2 { continue; }
-            let current = left(&u.at(now));
-            // A saved login the provider refuses can't take over.
-            let best = t.saved.iter().filter(|s| !s.active && s.account != t.account && !s.needs_login && s.problem.is_none())
-                .map(|s| (s.usage.as_ref().map(|u| left(&u.aged(s.as_of, now))).unwrap_or(50.), s))
-                .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            let Some((room, s)) = best else { continue };
-            if room < current + 10. { continue; }
-            {
-                let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-                let map = last.get_or_insert_with(std::collections::HashMap::new);
-                if map.get(&t.tool).is_some_and(|at| at.elapsed().as_secs() < 600) { continue; }
-                map.insert(t.tool.clone(), std::time::Instant::now());
-            }
+            if t.saved.len() < 2 || !t.near_limit(now) { continue; }
+            if self.account_chosen.get(&t.tool) == Some(&t.profile) && !t.used_up(now) { continue; }
+            if self.account_moved.get(&t.tool).is_some_and(|at| at.elapsed().as_secs() < 600) { continue; }
+            if self.accounts_saved_read.is_none_or(|at| at.elapsed().as_secs() >= 110) { self.refresh_accounts_with(true, cx); return; }
+            let Some((room, s)) = t.next(now) else { continue };
+            self.account_moved.insert(t.tool.clone(), std::time::Instant::now());
             let name = super::notifications::agent_name(&t.tool);
-            crate::ui::toast(format!("{name} is near its limit: switched to {} ({}% left)", s.profile, room.round() as i64), cx);
-            self.switch_account(t.tool.clone(), s.profile.clone(), cx);
+            crate::ui::toast(format!("{name} is near its limit: switching to {} ({}% left)", s.profile, room.round() as i64), cx);
+            self.account_chosen.remove(&t.tool);
+            self.start_switch(t.tool.clone(), s.profile.clone(), cx);
+            return;
         }
     }
-
-    pub(crate) fn refresh_accounts(&mut self, cx: &mut Context<Self>) { self.refresh_accounts_with(false, cx); }
 
     /// The saved accounts' limits again when they are about to be looked at (the limits shown) and were last read
     /// more than two minutes ago, so what shows is current without waiting for the ten-minute round.
@@ -317,18 +305,35 @@ impl Workspace {
     /// `saved`: also reads the limits of the accounts not in use (once at launch and now and then; each costs a
     /// request to the provider).
     pub(crate) fn refresh_accounts_with(&mut self, saved: bool, cx: &mut Context<Self>) {
-        if !crate::accounts::available() || self.accounts_refreshing { return; }
+        if !crate::accounts::available() { return; }
+        // One at a time; what is asked meanwhile comes right after.
+        if self.accounts_refreshing || self.account_switching { self.accounts_again = Some(saved || self.accounts_again == Some(true)); return; }
         self.accounts_refreshing = true;
+        let switches = self.account_switches;
         if saved { self.accounts_saved_read = Some(std::time::Instant::now()); }
         cx.spawn(async move |this, cx| {
-            let list = cx.background_spawn(async move { crate::accounts::status(saved) }).await;
+            let (list, stamp) = cx.background_spawn(async move {
+                let before = crate::accounts::stamp();
+                let list = crate::accounts::status(saved);
+                // Reading the saved logins may refresh and write them itself: that is no news.
+                (list, if saved { crate::accounts::stamp() } else { before })
+            }).await;
             let _ = this.update(cx, |ws, cx| {
                 ws.accounts_refreshing = false;
+                ws.accounts_stamp = Some(stamp);
+                // Read before or during a switch: it would show the old account again.
+                if ws.account_switching || ws.account_switches != switches {
+                    ws.accounts_again = Some(saved || ws.accounts_again == Some(true));
+                    if !ws.account_switching { ws.accounts_read_again(cx); }
+                    return;
+                }
+                if ws.accounts_again.is_some() { ws.accounts_read_again(cx); }
                 if std::mem::take(&mut ws.accounts_asked) { cx.notify(); }
                 // Remember each account's limits while it is the one in use, and give every saved account the
                 // last ones known, so switching can be chosen by what is left.
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                let mut list = list;
+                let Some(mut list) = list else { return };
+                if saved { ws.accounts_saved_read = Some(std::time::Instant::now()); }
                 let mut changed = false;
                 for t in &list {
                     // The accounts not in use whose limits aisw read itself just now (`--saved`).
@@ -344,15 +349,10 @@ impl Workspace {
                     let account = t.saved.iter().find(|s| s.active).map(|s| s.account.as_str()).unwrap_or(&t.account);
                     if let (Some(u), false) = (&t.usage, account.is_empty()) {
                         let key = format!("{}|{}", t.tool, account);
-                        // The weekly reset from the provider's own limits (this account is the one in use), else
-                        // the one known before for it.
-                        let limits = match t.tool.as_str() {
-                            "codex" => ws.usage.as_ref().map(|u| u.codex_limits.clone()),
-                            _ => None,
-                        };
-                        let week = limits.and_then(|l| l.iter().filter(|l| l.window.is_some_and(|w| w >= 6 * 86_400) || l.label.to_lowercase().contains("week")).find_map(|l| l.resets_at));
+                        // The weekly reset as aisw says it, else the one known before for this account. Not the one in
+                        // Codex's own logs: those are of whichever account ran last.
                         let remembered = ws.state.account_limits.get(&key).and_then(|(old, _)| old.week_resets);
-                        ws.state.account_limits.insert(key, (u.clone().with_week_reset(week, remembered, now as i64), now));
+                        ws.state.account_limits.insert(key, (u.clone().with_week_reset(None, remembered, now as i64), now));
                         changed = true;
                     }
                 }
@@ -361,9 +361,7 @@ impl Workspace {
                 // or asked to wait).
                 for t in list.iter_mut() {
                     let Some(old) = ws.accounts.iter().find(|o| o.tool == t.tool) else { continue };
-                    for s in t.saved.iter_mut().filter(|s| !saved || (s.usage.is_none() && !s.needs_login && s.problem.is_none())) {
-                        if let Some(o) = old.saved.iter().find(|o| o.profile == s.profile) { s.needs_login = o.needs_login; s.problem = o.problem.clone(); }
-                    }
+                    t.keep_refusals(old, saved);
                 }
                 for t in list.iter_mut() {
                     let tool = t.tool.clone();
@@ -379,10 +377,25 @@ impl Workspace {
     }
 
     /// `aisw <tool> <profile>`: the tool's running sessions go on with the new account. Limits are read again
-    /// after, and the phone is told.
+    /// after, and the phone is told. Chosen by a person: it stays until its limit is used up.
     pub(crate) fn switch_account(&mut self, tool: String, profile: String, cx: &mut Context<Self>) {
-        if self.account_switching { return; }
+        self.account_chosen.insert(tool.clone(), profile.clone());
+        self.start_switch(tool, profile, cx);
+    }
+
+    /// The accounts again, as asked while they couldn't be read.
+    fn accounts_read_again(&mut self, cx: &mut Context<Self>) {
+        if let Some(saved) = self.accounts_again.take() { self.refresh_accounts_with(saved, cx); }
+    }
+
+    fn start_switch(&mut self, tool: String, profile: String, cx: &mut Context<Self>) {
+        // Another one is under way: this one follows it (the last asked for, when there are more).
+        if self.account_switching {
+            if self.account_switch_to.as_ref() != Some(&(tool.clone(), profile.clone())) { self.account_next = Some((tool, profile)); } else { self.account_next = None; }
+            return;
+        }
         self.account_switching = true;
+        self.account_switches += 1;
         self.account_switch_to = Some((tool.clone(), profile.clone()));
         self.account_pick = false;
         cx.notify();
@@ -393,8 +406,10 @@ impl Workspace {
             super::upd(&this, handle, cx, move |ws, window, cx| {
                 ws.account_switching = false;
                 ws.account_switch_to = None;
+                ws.account_switches += 1;
                 match r {
                     Ok(()) => {
+                        if let Some(t) = ws.accounts.iter_mut().find(|t| t.tool == tool) { t.switched_to(&profile); }
                         // Codex reads its login only when it starts: its tabs start again in their conversations.
                         let (now, later) = ws.restart_after_switch(&tool, window, cx);
                         let name = super::notifications::agent_name(&tool);
@@ -403,13 +418,16 @@ impl Workspace {
                         if later > 0 { text += &format!(" · {later} at work restart{} when done", if later == 1 { "s" } else { "" }); }
                         crate::ui::toast(text.clone(), cx);
                         if let Some(tx) = &ws.companion_tx { let _ = tx.unbounded_send(Up::Note { text }); }
-                        ws.refresh_accounts(cx);
                     }
                     Err(e) => {
+                        ws.account_chosen.remove(&tool);
                         crate::ui::toast(format!("Couldn't switch: {e}"), cx);
                         if let Some(tx) = &ws.companion_tx { let _ = tx.unbounded_send(Up::Note { text: format!("Couldn't switch: {e}") }); }
                     }
                 }
+                if let Some((tool, profile)) = ws.account_next.take() { ws.start_switch(tool, profile, cx); }
+                // As it is now, whether it went well or not.
+                else { ws.accounts_again = Some(ws.accounts_again == Some(true)); ws.accounts_read_again(cx); }
                 cx.notify();
             });
         }).detach();

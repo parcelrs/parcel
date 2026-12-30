@@ -664,7 +664,7 @@ impl Workspace {
                 .child(if reading { icons::spinner(12., p.icon).into_any_element() } else { Icon::new(IconName::RefreshCw).size(px(13.)).text_color(p.icon).into_any_element() })
                 .on_click(cx.listener(|ws, _, _, cx| {
                     ws.refresh_usage(cx);
-                    if crate::accounts::available() && !ws.accounts_refreshing { ws.accounts_asked = true; ws.refresh_accounts_with(true, cx); }
+                    if crate::accounts::available() { ws.accounts_asked = true; ws.refresh_accounts_with(true, cx); }
                     cx.notify();
                 }));
             let head = h_flex().pr_1().child(div().flex_1().min_w_0().child(back("Accounts".into(), cx))).child(refresh);
@@ -731,7 +731,7 @@ impl Workspace {
                     ws.usage_anim.set((u64::MAX, std::time::Instant::now()));
                     ws.refresh_usage(cx);
                     // The accounts' limits too, the ones not in use included (a request to the provider for each).
-                    if crate::accounts::available() && !ws.accounts_refreshing { ws.accounts_asked = true; ws.refresh_accounts_with(true, cx); }
+                    if crate::accounts::available() { ws.accounts_asked = true; ws.refresh_accounts_with(true, cx); }
                 })))
             .child(canvas(|_, _, _| {}, move |_, _, window, _| if grow < 1. { window.request_animation_frame(); }).size_0());
         if tab == 1 {

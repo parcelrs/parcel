@@ -101,12 +101,84 @@ pub fn available() -> bool { binary().is_some() }
 /// Every tool with a saved account. Blocking (aisw asks the providers for limits): call it off the main thread.
 /// `saved`: also the limits of the accounts not in use (`--saved`, in the versions of aisw that have it: it asks
 /// the provider once for each of them, so not as often as the plain status).
-pub fn status(saved: bool) -> Vec<ToolAccounts> {
-    let Some(bin) = binary() else { return vec![] };
+/// None when aisw didn't answer, or not in time: what was known stays.
+pub fn status(saved: bool) -> Option<Vec<ToolAccounts>> {
+    let bin = binary()?;
     let mut args = vec!["status", "--json"];
     if saved { args.push("--saved"); }
-    let Ok(out) = Command::new(bin).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output() else { return vec![] };
-    serde_json::from_slice::<Vec<ToolAccounts>>(&out.stdout).unwrap_or_default().into_iter().filter(|t| !t.saved.is_empty()).collect()
+    let (ok, out, _) = run(&bin, &args, 90).ok()?;
+    if !ok { return None; }
+    Some(serde_json::from_str::<Vec<ToolAccounts>>(&out).ok()?.into_iter().filter(|t| !t.saved.is_empty()).collect())
+}
+
+/// Runs aisw with a time limit, so one that hangs (a Keychain question nobody sees) never blocks the next.
+fn run(bin: &std::path::Path, args: &[&str], seconds: u64) -> anyhow::Result<(bool, String, String)> {
+    use std::io::Read as _;
+    let mut child = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    // Read while waiting, so a long answer can't fill the pipe and stall it.
+    let read = |p: Option<Box<dyn std::io::Read + Send>>| std::thread::spawn(move || { let mut b = vec![]; if let Some(mut p) = p { let _ = p.read_to_end(&mut b); } String::from_utf8_lossy(&b).into_owned() });
+    let out = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        match child.try_wait()? {
+            Some(s) => return Ok((s.success(), out.join().unwrap_or_default(), err.join().unwrap_or_default())),
+            None if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(30)),
+            None => { let _ = child.kill(); let _ = child.wait(); anyhow::bail!("aisw didn't answer in time"); }
+        }
+    }
+}
+
+/// When the saved accounts, or the login Codex uses, last changed on disk: signing in again in a terminal is
+/// seen by it, so the limits are read again at once.
+pub fn stamp() -> [Option<std::time::SystemTime>; 2] {
+    let home = dirs::home_dir().unwrap_or_default();
+    let dir = |var: &str, name: &str| std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| home.join(name));
+    [dir("AISW_HOME", ".aisw").join("profiles.json"), dir("CODEX_HOME", ".codex").join("auth.json")].map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+/// How much of the tighter of the two windows is left.
+fn room(u: &Usage) -> f64 { (100. - u.five_hour_percent.unwrap_or(0.)).min(100. - u.week_percent.unwrap_or(0.)) }
+
+impl ToolAccounts {
+    /// The account in use is close to a limit (5-hour at 90 %, week at 95 %).
+    pub fn near_limit(&self, now: i64) -> bool {
+        self.usage.as_ref().map(|u| u.at(now)).is_some_and(|u| u.five_hour_percent.is_some_and(|v| v >= 90.) || u.week_percent.is_some_and(|v| v >= 95.))
+    }
+
+    /// Nothing at all is left of one of its windows.
+    pub fn used_up(&self, now: i64) -> bool { self.usage.as_ref().is_some_and(|u| room(&u.at(now)) < 0.5) }
+
+    /// Near a limit: the saved account to move to, wherever it is in the list, and what it has left. The one with
+    /// the most left as last seen (limits whose window has reset since count as unused, an account never seen as
+    /// half left), and only when it clearly has more. A login the provider refuses can't take over.
+    pub fn next(&self, now: i64) -> Option<(f64, &Saved)> {
+        if !self.near_limit(now) { return None; }
+        let current = room(&self.usage.as_ref()?.at(now));
+        self.saved.iter().filter(|s| !s.active && s.account != self.account && !s.needs_login && s.problem.is_none())
+            .map(|s| (s.usage.as_ref().map(|u| room(&u.aged(s.as_of, now))).unwrap_or(50.), s))
+            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            .filter(|(left, _)| *left >= current + 10.)
+    }
+
+    /// As it stands right after a switch to `profile`, until aisw is asked again.
+    pub fn switched_to(&mut self, profile: &str) {
+        let Some(to) = self.saved.iter().find(|s| s.profile == profile).cloned() else { return };
+        for s in &mut self.saved { s.active = s.profile == profile; }
+        self.profile = to.profile;
+        self.account = to.account;
+        self.logged_in = true;
+        self.usage = None; // the row shows what was last known of it, with its age
+    }
+
+    /// What earlier rounds said of the saved logins, for those this one says nothing about. `saved`: this round
+    /// read them. A login whose limits came through works, so nothing said against it before stays.
+    pub fn keep_refusals(&mut self, old: &ToolAccounts, saved: bool) {
+        let live = self.usage.is_some();
+        for s in self.saved.iter_mut().filter(|s| !s.needs_login && s.problem.is_none() && if s.active { !live } else { !saved || s.usage.is_none() }) {
+            if let Some(o) = old.saved.iter().find(|o| o.profile == s.profile) { s.needs_login = o.needs_login; s.problem = o.problem.clone(); }
+        }
+    }
 }
 
 /// `aisw <tool> <profile>`. Blocking.
@@ -114,9 +186,9 @@ pub fn switch(tool: &str, profile: &str) -> anyhow::Result<()> {
     let bin = binary().ok_or_else(|| anyhow::anyhow!("aisw isn't installed"))?;
     let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !ok(tool) || !ok(profile) { anyhow::bail!("not a valid account name"); }
-    let out = Command::new(bin).args([tool, profile]).stdin(Stdio::null()).output()?;
-    if out.status.success() { return Ok(()); }
-    let err = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()).unwrap_or_else(|| "aisw couldn't switch".into());
+    let (done, _, err) = run(&bin, &[tool, profile], 45)?;
+    if done { return Ok(()); }
+    let err = err.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().trim_start_matches("aisw: ").to_string()).unwrap_or_else(|| "aisw couldn't switch".into());
     anyhow::bail!("{err}")
 }
 
@@ -166,6 +238,63 @@ mod tests {
         assert!(!s[0].needs_login && s[0].problem.is_none());
         assert!(s[1].needs_login && s[2].problem.as_deref().is_some_and(|p| p.contains("not allowed")));
         assert!(!serde_json::to_string(&s[0]).unwrap().contains("needs_login"));
+    }
+
+    fn codex(active: usize, week: &[f64], resets: &[i64]) -> ToolAccounts {
+        let saved: Vec<Saved> = week.iter().zip(resets).enumerate().map(|(i, (w, r))| Saved { profile: format!("p{i}"), account: format!("a{i}"), active: i == active,
+            usage: Some(Usage { week_percent: Some(*w), week_resets: Some(*r), ..Default::default() }), as_of: Some(1_796_000_000), ..Default::default() }).collect();
+        ToolAccounts { tool: "codex".into(), account: format!("a{active}"), profile: format!("p{active}"), usage: saved[active].usage.clone(), saved, ..Default::default() }
+    }
+
+    #[test]
+    fn from_the_last_account_it_goes_back_to_the_first_once_that_has_reset() {
+        let now = 1_796_000_000;
+        // All used up, the last one in use: nowhere to go.
+        assert!(codex(2, &[96., 97., 98.], &[now + 60, now + 9000, now + 9000]).next(now).is_none());
+        // The first one's week starts over: back to it, though its numbers are still the old ones.
+        let t = codex(2, &[96., 97., 98.], &[now + 60, now + 9000, now + 9000]);
+        let (left, s) = t.next(now + 61).unwrap();
+        assert!(s.profile == "p0" && left == 100.);
+        // Not near a limit: it stays.
+        assert!(codex(2, &[0., 0., 40.], &[now + 60; 3]).next(now).is_none());
+        // A refused login is passed over.
+        let mut t = codex(2, &[0., 50., 98.], &[now + 9000; 3]);
+        t.saved[0].needs_login = true;
+        assert_eq!(t.next(now).unwrap().1.profile, "p1");
+    }
+
+    #[test]
+    fn a_login_signed_in_again_is_no_longer_called_refused() {
+        let now = 1_796_000_000;
+        let mut old = codex(1, &[10., 20.], &[now + 9000; 2]);
+        old.saved[0].needs_login = true;
+        old.saved[1].needs_login = true;
+        // A round that read it: its limits came through. The one in use answers in every round.
+        let mut t = codex(1, &[10., 20.], &[now + 9000; 2]);
+        t.keep_refusals(&old, true);
+        assert!(!t.saved[0].needs_login && !t.saved[1].needs_login);
+        // A round that didn't ask about the others keeps what is known of them.
+        let mut t = codex(1, &[10., 20.], &[now + 9000; 2]);
+        t.keep_refusals(&old, false);
+        assert!(t.saved[0].needs_login && !t.saved[1].needs_login);
+    }
+
+    #[test]
+    fn a_switch_shows_at_once() {
+        let mut t = codex(1, &[10., 20.], &[5; 2]);
+        t.switched_to("p0");
+        assert!(t.saved[0].active && !t.saved[1].active && t.profile == "p0" && t.account == "a0" && t.usage.is_none());
+        t.switched_to("gone");
+        assert!(t.saved[0].active);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_aisw_that_hangs_or_fails_is_told_apart_from_no_accounts() {
+        let sh = std::path::Path::new("/bin/sh");
+        assert!(run(sh, &["-c", "exec sleep 20"], 1).is_err());
+        let (ok, out, err) = run(sh, &["-c", "echo a; echo b >&2; exit 3"], 5).unwrap();
+        assert!(!ok && out == "a\n" && err == "b\n");
     }
 
     #[test]

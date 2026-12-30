@@ -399,6 +399,12 @@ pub struct Workspace {
     pub(crate) account_switching: bool,
     /// The account being switched to (tool, profile), whose row shows the spinner.
     pub(crate) account_switch_to: Option<(String, String)>,
+    /// The one asked for meanwhile, how many switches have started or ended (a reading from before one is stale),
+    /// the accounts chosen by hand per tool, and when each tool was last moved by itself.
+    pub(crate) account_next: Option<(String, String)>,
+    pub(crate) account_switches: u64,
+    pub(crate) account_chosen: HashMap<String, String>,
+    pub(crate) account_moved: HashMap<String, std::time::Instant>,
     /// Terminals (by id) whose agent starts again in its conversation when its turn ends: it was at work when its
     /// account was switched (see `restart_after_switch`).
     pub(crate) restart_after_turn: HashSet<String>,
@@ -612,6 +618,9 @@ pub struct Workspace {
     /// The accounts are being read (one read at a time), and the refresh button asked for it (its spinner turns).
     pub(crate) accounts_refreshing: bool,
     pub(crate) accounts_asked: bool,
+    /// Asked for while it couldn't be done (true: the saved accounts too), and the logins on disk as last read.
+    pub(crate) accounts_again: Option<bool>,
+    pub(crate) accounts_stamp: Option<[Option<std::time::SystemTime>; 2]>,
     /// The saved accounts whose details are opened in the limits view ("<tool>|<profile>").
     pub(crate) accounts_open: std::collections::HashSet<String>,
     /// Limits tab view: false the numbers, true the pace chart.
@@ -860,6 +869,10 @@ impl Workspace {
             accounts: vec![],
             account_switching: false,
             account_switch_to: None,
+            account_next: None,
+            account_switches: 0,
+            account_chosen: HashMap::new(),
+            account_moved: HashMap::new(),
             restart_after_turn: HashSet::new(),
             account_pick: false,
             ws_menu: false,
@@ -1019,6 +1032,8 @@ impl Workspace {
             usage_refreshing: false,
             accounts_refreshing: false,
             accounts_asked: false,
+            accounts_again: None,
+            accounts_stamp: None,
             accounts_open: Default::default(),
             limit_history: Default::default(),
             home_page: 0,
@@ -1134,6 +1149,18 @@ impl Workspace {
                 cx.background_executor().timer(std::time::Duration::from_secs(120)).await;
                 round += 1;
                 if this.update(cx, |ws, cx| ws.refresh_accounts_with(round % 5 == 0, cx)).is_err() { break; }
+            }
+        }).detach();
+        // Signing in to an account again (in a terminal, with aisw or the agent itself) shows within seconds.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(8)).await;
+                let stamp = cx.background_spawn(async { crate::accounts::stamp() }).await;
+                if this.update(cx, |ws, cx| {
+                    if ws.accounts_refreshing || ws.account_switching || ws.accounts_stamp.is_none_or(|s| s == stamp) { return; }
+                    ws.accounts_stamp = Some(stamp);
+                    ws.refresh_accounts_with(true, cx);
+                }).is_err() { break; }
             }
         }).detach();
         // Nothing here yet, but workspaces imported from other apps before are read again: they come in by

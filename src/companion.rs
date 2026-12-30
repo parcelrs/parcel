@@ -12,6 +12,8 @@ use std::time::Duration;
 pub struct State { pub agents: Vec<AgentInfo>, pub projects: Vec<ProjectInfo>, pub tools: Vec<String>,
     /// The workspaces in the Mac's order, for the phone's picker.
     #[serde(default)] pub workspaces: Vec<String>, #[serde(default)] pub accounts: Vec<crate::accounts::ToolAccounts>,
+    /// The account being switched to ("<tool>|<profile>") while that runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub switching: Option<String>,
     /// Keep awake with the lid closed; absent where the Mac can't (the phone hides its switch).
     #[serde(skip_serializing_if = "Option::is_none")] pub awake: Option<AwakeInfo> }
 
