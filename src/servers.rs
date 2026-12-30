@@ -112,6 +112,12 @@ fn parse_etime(s: &str) -> u64 {
     days * 86400 + secs
 }
 
+/// How the Python of Xcode, Homebrew and python.org shows on macOS: it runs from inside a small app of its own.
+const PYTHON_APP: &str = "/Python.app/Contents/MacOS/Python";
+
+/// The program's path; that Python is a program like any other, not an app ("python3").
+fn program(path: String) -> String { if path.ends_with(PYTHON_APP) { "python3".into() } else { path } }
+
 /// Apps and system services that listen on ports but are not dev servers.
 fn is_system(path: &str) -> bool {
     path.contains(".app/Contents") || path.starts_with("/System/") || path.starts_with("/usr/libexec/") || path.starts_with("/usr/sbin/")
@@ -456,7 +462,8 @@ fn node_package(arg: &str) -> Option<String> {
 /// What a process counts as for "who uses the memory": its app ("Google Chrome"), the package a node script comes
 /// from ("chrome-devtools-mcp"), or the program.
 fn label_of(p: &Proc) -> String {
-    for s in [&p.name, &p.args] {
+    let args = p.args.split_once(PYTHON_APP).map_or(p.args.as_str(), |(_, rest)| rest);
+    for s in [p.name.as_str(), args] {
         if let Some((before, _)) = s.split_once(".app/") {
             if let Some(app) = before.rsplit('/').next().filter(|a| !a.is_empty()) { return app.to_string(); }
         }
@@ -594,7 +601,7 @@ fn scan_unix() -> (Vec<(u16, u32, String)>, Vec<Proc>) {
     for line in run("ps", &["-A", "-o", "pid=,ppid=,rss=,%cpu=,etime=,comm="]).lines() {
         let mut it = line.split_whitespace();
         let (Some(pid), Some(ppid), Some(rss), Some(cpu), Some(et)) = (it.next(), it.next(), it.next(), it.next(), it.next()) else { continue };
-        let name = it.collect::<Vec<_>>().join(" ");
+        let name = program(it.collect::<Vec<_>>().join(" "));
         procs.push(Proc { pid: pid.parse().unwrap_or(0), ppid: ppid.parse().unwrap_or(0), rss: rss.parse::<u64>().unwrap_or(0) * 1024, cpu: cpu.replace(',', ".").parse().unwrap_or(0.), uptime: parse_etime(et), name, ..Default::default() });
     }
     // Command lines, shown in the process tree ("pnpm dev" rather than "node").
@@ -693,6 +700,23 @@ mod tests {
         assert_eq!(parse_etime("00:05"), 5);
         assert_eq!(parse_etime("01:02:03"), 3723);
         assert_eq!(parse_etime("2-00:00:10"), 172810);
+    }
+    /// Python run from Xcode or Homebrew sits in a "Python.app"; its servers are the user's, not an app's.
+    #[test]
+    fn a_python_server_on_macos_is_found() {
+        let dir = std::env::temp_dir().join(format!("parcel-servers-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pyproject.toml"), "").unwrap();
+        let cwds: HashMap<u32, PathBuf> = [(20, dir.clone())].into();
+        for path in ["/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
+            "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python"] {
+            let name = program(path.to_string());
+            let procs = vec![proc(10, 1, "-zsh", "-zsh"), proc(20, 10, &name, &format!("{path} manage.py runserver"))];
+            let found = find_servers(vec![(8000, 20, name.clone())], &procs, &cwds);
+            assert_eq!(found.iter().map(|s| (s.port, s.name.as_str())).collect::<Vec<_>>(), [(8000, "python3")]);
+            assert_eq!(label_of(&procs[1]), "manage.py");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
     fn proc(pid: u32, ppid: u32, name: &str, args: &str) -> Proc { Proc { pid, ppid, name: name.into(), args: args.into(), rss: 1 << 20, uptime: 60, ..Default::default() } }
 
